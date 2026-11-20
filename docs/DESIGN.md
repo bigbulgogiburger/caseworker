@@ -114,7 +114,7 @@ graph TD
     T2[jira — Atlassian MCP, router]
   end
   subgraph WF["workflows/ — fan-out"]
-    P[recon · plan · implement · verify]
+    P[plan · plan-check · implement · verify]
   end
   H["hooks.json — PreToolUse(Bash|PowerShell) · PreToolUse(Edit|Write) · PostToolUse · SessionStart · Stop"]
   R --> S & G & W & GR & L
@@ -143,7 +143,7 @@ caseworker/
 ├── herdr-plugin.toml         # 같은 저장소가 Herdr 플러그인이다(스크립트 공유)
 ├── trackers/{_contract.md, local/, github/, jira/}
 ├── skills/{issue, setup, new, loop, graph, grilling, grill-me, kb-ingest}
-├── workflows/{recon,plan,implement,verify}.js
+├── workflows/{plan,plan-check,implement,verify}.js
 ├── agents/                   # Spring 7 · Vue 7 · cross-repo 1
 ├── schemas/{harness,state,case,loop}.schema.json
 └── evals/                    # 5 케이스 + _scaffold
@@ -190,7 +190,7 @@ caseworker/
 
 설계 판단 3가지:
 
-- **`.caseworker/` 는 커밋한다.** `.claude/runtime/` 은 gitignore 지만 이슈 본문·결정·진행 로그는 코드와 같은 히스토리에 남는 것이 이 트래커의 요점이다 — 어느 커밋 시점에 요구가 무엇이었는지 `git log` 로 되짚을 수 있다.
+- **`.caseworker/` 는 커밋한다.** `.claude/runtime/` 은 gitignore 지만 이슈 본문·결정·진행 로그는 코드와 같은 히스토리에 남는 것이 이 트래커의 요점이다 — 어느 커밋 시점에 요구가 무엇이었는지 `git log` 로 되짚을 수 있다. 이슈 작업트리로 일하면 기록은 상태 JSON 처럼 메인 체크아웃에 쌓인다(어댑터 계약 `ctx.root` = 메인). 그래서 하네스는 기록만 바뀐 변경을 문서로 다룬다 — 커밋 판정의 docs-only · 게이트 신선도 · `--main` 의 깨끗한 트리 검사(`lib/config.mjs` `trackerRecordGlobs`).
 - **댓글은 파일당 1건, 엣지는 append-only.** 병렬 레인·worktree 가 같은 파일을 동시에 건드릴 일이 없다. 팀 공유에서 실제로 부딪히는 건 `issue.json.status` 한 필드뿐이고, 규율은 **later-wins** 다(상태는 사실의 기록이지 누적 원장이 아니다).
 - **브랜치 상태와 이슈를 합치지 않는다.** `.claude/runtime/issues/<branch>.json`(브랜치 = 작업 단위)과 `.caseworker/cases/<KEY>/`(이슈 = 요구 단위)는 별개 축이다. 한 이슈를 여러 브랜치로 나눠 잡는 일이 실제로 있기 때문이다.
 
@@ -223,7 +223,7 @@ caseworker/
 - `check` / `init` / `record` / `verdict` / `status` / `session start|stop`
 - **caps 필수**: `max_rounds | max_cost_usd | max_minutes` 중 하나도 없으면 `init` 이 거부한다. 상한 없는 무인 루프는 만들지 않는다
 - **서킷브레이커**: 연속 무변경 라운드 수 · 동일 에러 반복 수 → `ESCALATE`
-- **anti-gaming**: DoD probe 를 `held_out` 으로 표시할 수 있고, 그 자산은 `protected[]` 로 편집이 막힌다. "테스트를 고쳐서 초록을 만드는" 경로를 파일 권한 수준에서 끊는다
+- **anti-gaming**: DoD 항목(probe·tests)을 `held_out` 으로 표시할 수 있고(구현 레인 프롬프트와 구현 중 확인 `gate.mjs --try` 에 실리지 않고 push 전 게이트에서만 돈다), 그 자산은 `protected[]` 로 편집이 막힌다. "테스트를 고쳐서 초록을 만드는" 경로를 파일 권한 수준에서 끊는다
 - **무인 라운드는 Stop 훅**이 되먹인다. `session_id` 가 다르면 무시한다(같은 프로젝트의 다른 세션을 막지 않는다). 예외·손상은 fail-open 이 아니라 **루프 정지** 다 — 루프를 계속 도는 쪽이 비용이고, 멈추는 쪽이 안전하다
 
 **knowledge** — wiki 표 upsert·정합 점검·자동 메모리 인덱스는 계승했다. 추가한 것은 세션 진입 브리프와 `.md` 쓰기 경고, 그리고 `complete` 가 남기는 `memory-candidates/<slug>-<시각>.md` 다. **자동 메모리로의 승격은 사람이 한다** — 추출은 기계, 판단은 사람.
@@ -263,7 +263,7 @@ Herdr 는 pane 안의 코딩 에이전트를 인식해 `idle·working·blocked·
 |------|------|------|
 | `lib/herdr.mjs` | `herdrEnv`·`herdr(args)`(3초 타임아웃, throw 없음)·`buildStatus`(훅과 같은 신선도 축 = 인덱스 지문 + `treeAccepted`)·`herdrReport`·`herdrPing` | 모든 연동의 바닥 |
 | 자동 보고 | `issue-start`(stage) · `issue-set --stage/--review` · `gate.mjs`(FAIL→request, full PASS→done) · `loop.mjs record`(STOP→done, ESCALATE→request) · `issue-complete`(성공/거부) · `commit-gate` deny | 스크립트가 상태를 쓴 직후 |
-| `herdr-report.mjs` | 라우터가 사람 게이트(계획 승인·human DoD) 직전에 부르는 CLI · `--status` 는 토큰 계산만 | stages.md |
+| `herdr-report.mjs` | 라우터가 사람 게이트(계획 승인·human DoD) 직전에 부르는 CLI · `--status` 는 토큰 계산만 | stages-front.md |
 | `herdr-plugin.toml` + `herdr-plugin.mjs` | Herdr 플러그인: 팝업 5(status·gate×2·loop·new) · 액션 2(report·adopt) · 이벤트 `worktree.created` → `issue-start --adopt`. 문맥 키는 0.9.0 실측(`focused_pane_cwd`·`workspace_cwd`·`focused_pane_id`·`workspace_id`) | `herdr plugin install owner/repo` |
 | `herdr-lanes.mjs` | 레인 실행기 — pane split → `agent start --kind` → 프롬프트 파일 → `agent prompt --wait` → **`agent get` 이 working 인지 확인, 아니면 `send-keys enter`**(미제출 함정) → `agent wait` → 사이드카 JSON 회수 → (선택) pane close. verify 부터 붙였다: codex·grok 이 Claude 의 diff 를 심판하면 maker≠verifier 가 모델 차원에서 성립한다. **implement**(0.4.0): 상태 JSON `lanes[]` 마다 git worktree(`<runtime>/herdr/worktrees/`) + driver 옆 pane 에 plan 이 고른 kind 를 띄우고, 끝나면 diff 를 패치로 회수해 메인에 적용(`git apply` → `--3way` → conflict 보고) — 레인은 커밋하지 않는다. 기동 직후 다이얼로그(codex 디렉터리 신뢰·업데이트·teach)는 프롬프트 **전에** 걷고, 에이전트가 사라졌으면 입력을 보내지 않는다(다이얼로그에 프롬프트를 보내면 quit 뒤 남은 글자가 셸에서 실행된다 — 실측) | `harness.json.herdr.lanes` |
 

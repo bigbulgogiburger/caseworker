@@ -56,6 +56,12 @@ const RULES = [
     why: '환경 파일 및 fixture 경로도 Codex 디렉터리로 통일' },
   { find: "'.claude'", to: "'.codex'", min: 1,
     why: '디렉터리 생성 및 탐색 제외 목록' },
+  // 정규식 리터럴 안에서는 경로가 `\.claude\/` 로 적혀 위 규칙에 걸리지 않는다 — 스크립트는 .codex 를 쓰는데
+  // 테스트 단언만 .claude 를 기대해 생성물에서 실패했다.
+  { find: '\\.claude\\/', to: '\\.codex\\/', min: 0,
+    why: '정규식 안의 이스케이프된 경로 — 테스트 단언이 Codex 디렉터리를 보게 한다' },
+  { find: '.claude-plugin/plugin.json', to: '.codex-plugin/plugin.json', min: 0,
+    why: '플러그인 자신의 매니페스트 위치(버전 정본)' },
   // Codex 에는 슬래시·달러 같은 스킬 호출 문법이 **없다**(실측: 프롬프트의 <skills_instructions>
   // 는 "SKILL.md 에 든 지시문" 이라고만 하고 호출 문법을 주지 않는다). 다만 스킬 이름 자체는
   // `<plugin>:<skill>` 로 등재된다(`jira-harness:grill-me` 확인). 그래서 슬래시만 뗀다.
@@ -308,6 +314,11 @@ const hookEvents = hooks && hooks.hooks ? Object.keys(hooks.hooks) : [];
 const validationDoc = existsSync(join(OUT, 'plugins', NAME, 'docs', 'codex-validation.md'))
   ? `자세한 검증 방법과 포팅 범위: [\`plugins/${NAME}/docs/codex-validation.md\`](plugins/${NAME}/docs/codex-validation.md).`
   : null;
+// 원본의 workflows/*.js 가운데 Codex 실행기가 없는 것 — 리뷰(verify)만 lanes-codex.mjs 로 옮겼다. 이름을 원본에서 읽어 README 가 낡지 않게 한다
+const workflowsSrc = join(SRC, 'workflows');
+const unportedWorkflows = existsSync(workflowsSrc)
+  ? readdirSync(workflowsSrc).filter((f) => f.endsWith('.js')).map((f) => f.slice(0, -3)).filter((n) => n !== 'verify').sort()
+  : [];
 
 emit('README.md', [
   `# ${NAME} (Codex)`,
@@ -388,8 +399,10 @@ emit('README.md', [
   '',
   '- **리뷰 레인 실주행** — `lanes-codex.mjs` 는 구문과 "설정 없음" 경로만 확인했습니다.',
   '  실제 LLM 레인이 완주해 finding 을 모으는 것은 미검증입니다.',
-  '- **`recon` / `plan` / `implement` 워크플로 미이식** — 문서 계약은 보존했지만 Codex 실행기를',
-  '  새로 만들지 않았습니다. 임의 구현으로 채우지 않았습니다.',
+  ...(unportedWorkflows.length ? [
+    `- **${unportedWorkflows.map((n) => `\`${n}\``).join(' / ')} 워크플로 미이식** — 문서 계약은 보존했지만 Codex 실행기를`,
+    '  새로 만들지 않았습니다. 임의 구현으로 채우지 않았습니다.',
+  ] : []),
   '- **`apply_patch` 계열 훅** — 파일 경로를 보는 훅은 Claude 의 `tool_name`/`file_path` 를',
   '  가정합니다. Codex 는 `apply_patch` + `tool_input.command` 로 보내므로 무시될 수 있습니다(정적 확인).',
   ...(validationDoc ? ['', validationDoc] : []),

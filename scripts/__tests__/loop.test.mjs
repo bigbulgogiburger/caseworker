@@ -194,6 +194,24 @@ test('protect 훅: protected 비어 있으면 통과 · mode=suggest 는 경고�
   assert.equal(w.out.hookSpecificOutput, undefined);
 });
 
+test('protect 훅: 이슈 작업트리·레인 작업트리 안의 파일은 그 작업트리 기준으로 판정한다 — 작업트리에서 고쳐도 · 메인에서 절대 경로로 고쳐도 · 아직 없는 파일도 · 같은 상대 경로라도 다른 저장소는 통과', () => {
+  const dir = makeRepo({ protectedGlobs: ['tests/heldout/**'] });
+  const denied = (r, what) => assert.equal(r.out?.hookSpecificOutput?.permissionDecision, 'deny', `${what}: ${r.stdout}${r.stderr}`);
+  const wt = join(dir, '.claude', 'worktrees', 'ABC-1');
+  g(dir, 'worktree', 'add', '-q', '-b', 'feat/ABC-1', wt);
+  denied(protectHook(dir, join(wt, 'tests/heldout/probe.txt'), { cwd: wt }), '작업트리에서 절대 경로');
+  denied(protectHook(dir, 'tests/heldout/probe.txt', { cwd: wt }), '작업트리에서 상대 경로');
+  denied(protectHook(dir, join(wt, 'tests/heldout/probe.txt')), '메인에서 작업트리 파일을 절대 경로로');
+  denied(protectHook(dir, join(wt, 'tests/heldout/new/probe2.txt'), { cwd: wt }), '아직 없는 파일');
+  assert.equal(protectHook(dir, join(wt, 'backend/App.java'), { cwd: wt }).out, null, '작업트리의 보호 밖 파일은 통과');
+  const lane = join(dir, '.claude', 'runtime', 'herdr', 'worktrees', 'feat-ABC-1', 'a');
+  g(dir, 'worktree', 'add', '-q', '-b', 'lane/feat-ABC-1/a', lane);
+  denied(protectHook(dir, join(lane, 'tests/heldout/probe.txt'), { cwd: lane }), '레인 작업트리');
+  denied(protectHook(dir, join(lane, 'tests/heldout/probe.txt')), '메인에서 레인 파일을 절대 경로로');
+  const other = makeRepo(); // 다른 저장소 — 상대 경로가 같아도 이 프로젝트의 보호 대상이 아니다
+  assert.equal(protectHook(dir, join(other, 'tests/heldout/probe.txt')).out, null, '다른 저장소');
+});
+
 // ---------------------------------------------------------------- gate held_out
 
 test('gate: held_out DoD 프로브는 --commit 에서 돌지 않고 full 에서만 돈다(commit 은 DoD 를 아예 돌리지 않는다)', () => {

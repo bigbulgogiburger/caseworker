@@ -31,7 +31,7 @@ jira 등 router 트래커에서는 case 노드가 없다 — `graph.jsonl` 의 �
 | 그래프가 성한가 | `lint` | 위반: `cycle` · `dangling-key`(case 도 ADR 도 아닌 키) · `parent-closed-child-open` · `in-progress-without-branch`(issue-start 를 안 거친 착수) · `duplicate-edge` · `self-edge`. exit 1 이면 고친 뒤 재실행 |
 | 결정이 어떻게 뒤집혔나 | `adr-timeline [--docs docs] [--pattern <헤딩 정규식>] [--write]` | 마크다운 헤딩의 `ADR-N` + 날짜 + "대체/반전/supersedes/→" 문장으로 타임라인. `superseded_by` 가 비어 있지 않으면 **현행이 아니다**. `--write` 면 `supersedes` 엣지를 graph.jsonl 에 남긴다(중복은 안 쓴다) |
 
-## implement 단계와의 연결(stages.md §implement)
+## implement 단계와의 연결(stages-front.md §implement)
 
 레인 2개 이상이면 fan-out **전에**: ① `lanes <keys> --touched <plan 사이드카에서 뽑은 {KEY:[files]}>` → `parallel_ok` 가 아니면 레인을 다시 자른다(겹치는 파일을 한 레인에 몰거나 wave 를 나눈다) ② 레인마다 `claim KEY --by <lane 이름>` ③ 끝나면 `--release`. 이 순서를 건너뛰면 두 worktree 가 같은 파일을 고쳐 머지에서 터진다.
 

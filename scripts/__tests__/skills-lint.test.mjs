@@ -240,6 +240,84 @@ describe('skills-lint — 실제 skills/*', () => {
   });
 });
 
+// ---------- 문서 안 상대 링크 · 들여오지 않은 기능의 흔적 ----------
+// SKILL.md 본문의 references/ 만 보는 위 점검은 references/*.md 끼리의 링크(stages-front.md → stages-back.md 등)를 보지 않는다.
+// jira-harness 3.12 가 stages.md 를 둘로 나눴을 때 남은 링크가 그 사각지대였다.
+
+/** md 텍스트의 상대 링크 대상 — 코드 블록·인라인 코드 안은 링크가 아니다 */
+function relativeLinks(text) {
+  const plain = text.replace(/```[\s\S]*?```/g, '').replace(/`[^`\n]*`/g, '');
+  return [...plain.matchAll(/\]\(([^)\s]+)\)/g)].map(m => m[1].split('#')[0]).filter(t => t && !/^[a-z][a-z0-9+.-]*:/i.test(t));
+}
+
+/** dir 아래 .md 전부에서 실재하지 않는 상대 링크 → [{file, target}] */
+function brokenLinks(dir) {
+  const out = [];
+  const walk = d => {
+    for (const e of readdirSync(d)) {
+      const p = join(d, e);
+      if (statSync(p).isDirectory()) walk(p);
+      else if (p.endsWith('.md')) for (const t of relativeLinks(readFileSync(p, 'utf8'))) if (!existsSync(join(dirname(p), t))) out.push({ file: p, target: t });
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+describe('skills-lint — 문서 링크와 걷어낸 기능', () => {
+  test('위반 주입: 없는 문서를 가리키는 references 끼리의 링크를 잡는다 · 인라인 코드 안은 링크로 보지 않는다', () => {
+    const { root, dir } = makeFixtureSkill('linkskill', '---\nname: linkskill\ndescription: x\n---\n', {
+      'references/a.md': '[뒤](b.md) · [없음](gone.md) · `[코드](nope.md)` · [밖](https://example.com)\n',
+      'references/b.md': '[앞](a.md#start)\n',
+    });
+    try {
+      assert.deepEqual(brokenLinks(dir).map(b => b.target), ['gone.md']);
+    } finally { cleanup(root); }
+  });
+
+  test('skills/* 의 .md 상대 링크가 전부 실재한다', () => {
+    const broken = brokenLinks(SKILLS_DIR).map(b => `${b.file.slice(PLUGIN_ROOT.length + 1)} → ${b.target}`);
+    assert.deepEqual(broken, []);
+  });
+
+  test('위반 주입: 지운 stages.md · 하위이슈 확장의 흔적을 잡는다(stages-front.md 는 잡지 않는다)', () => {
+    const { root, dir } = makeFixtureSkill('residueskill', '---\nname: residueskill\ndescription: x\n---\n', {
+      'references/a.md': [
+        '[앞](stages-front.md) · [뒤](stages-back.md)',
+        '절차는 [stages.md](stages.md) 를 본다',
+        '`issue-start.mjs <KEY> --group ABC-10=ABC-11` 로 시작',
+        '`harness.json` `subtasks.match` 밖은 제외',
+      ].join('\n') + '\n',
+    });
+    try {
+      assert.deepEqual(staleResidue(dir).map(h => h.line), [2, 3, 4]);
+    } finally { cleanup(root); }
+  });
+
+  test('issue 스킬 문서에 지운 stages.md 와 들여오지 않은 하위이슈 확장(issue-subtasks · subtasks.match · --group)이 없다', () => {
+    const dir = join(SKILLS_DIR, 'issue');
+    assert.equal(existsSync(join(dir, 'references', 'stages.md')), false, 'stages.md 는 stages-front.md · stages-back.md 로 나뉘었다');
+    assert.deepEqual(staleResidue(dir).map(h => `${h.file.slice(PLUGIN_ROOT.length + 1)}:${h.line}`), []);
+  });
+});
+
+/** dir 아래 .md 에서 지운 stages.md 를 가리키거나 들여오지 않은 하위이슈 확장(issue-subtasks · subtasks.match · --group · 상태의 subtasks)을 말하는 줄 */
+function staleResidue(dir) {
+  const hits = [];
+  const walk = d => {
+    for (const e of readdirSync(d)) {
+      const p = join(d, e);
+      if (statSync(p).isDirectory()) { walk(p); continue; }
+      if (!p.endsWith('.md')) continue;
+      readFileSync(p, 'utf8').split(/\r?\n/).forEach((l, i) => {
+        if (/(?<![-\w])stages\.md|issue-subtasks|subtasks\.match|--group\b|`subtasks`/.test(l)) hits.push({ file: p, line: i + 1 });
+      });
+    }
+  };
+  walk(dir);
+  return hits;
+}
+
 // ---------- hygiene ----------
 
 describe('skills-lint — hygiene', () => {

@@ -12,10 +12,11 @@ import { join, resolve, relative, dirname, basename } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { DEFAULTS, CONFIG_REL, loadConfig, parseBranch, statePath, newState, writeState, readState, matchesAny } from './lib/config.mjs';
+import { DEFAULTS, CONFIG_REL, loadConfig, statePath, newState, writeState } from './lib/config.mjs';
 import { assertValid } from './lib/schema.mjs';
 import { git } from './lib/git.mjs';
 import { findBash } from './lib/shell.mjs';
+import { injectCases, probeBranch } from './lib/inject.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(HERE, '..');
@@ -75,7 +76,7 @@ function commandsFor(kind, dir) {
   const notes = [];
   if (kind === 'gradle') {
     if (!existsSync(join(dir, 'gradlew')) && !existsSync(join(dir, 'gradlew.bat'))) notes.push('gradle wrapper(gradlew) 없음 — 명령을 gradle 로 바꿔야 할 수 있다');
-    return { cmds: { compile: './gradlew compileJava compileTestJava -q', lint: null, build: './gradlew build -x test', test: './gradlew test' }, notes };
+    return { cmds: { compile: './gradlew compileJava compileTestJava -q', lint: null, build: './gradlew build -x test', test: './gradlew test', related: { adapter: 'gradle-junit', run: './gradlew test' } }, notes };
   }
   if (kind === 'maven') {
     const mvn = existsSync(join(dir, 'mvnw')) || existsSync(join(dir, 'mvnw.cmd')) ? './mvnw' : 'mvn';
@@ -102,6 +103,7 @@ function commandsFor(kind, dir) {
         lint,
         build: script('build'),
         test: usesVitest ? 'npx vitest run' : script('test'),
+        ...(usesVitest ? { related: { adapter: 'vitest', run: 'npx vitest run' } } : {}),
       },
       notes,
     };
@@ -607,61 +609,6 @@ function cmdUpgrade() {
 
 // ================================================================= inject (위반 주입)
 
-function probeBranch(cfg) {
-  const cands = [String(cfg.branch_template ?? DEFAULTS.branch_template).replace('{keys}', `${cfg.issue_prefix}-1`), `feat/${cfg.issue_prefix}-1`];
-  for (const b of cands) if (parseBranch(b, cfg)) return b;
-  return null;
-}
-
-/** 코드 변경으로 인정되는(=docs_only 가 아닌) 프로브 파일 경로를 고른다. */
-function probeFile(cfg) {
-  const stack = Object.values(cfg.stacks ?? {})[0];
-  const cands = [stack && stack.dir && stack.dir !== '.' ? `${String(stack.dir).replace(/\/$/, '')}/.caseworker-probe` : null, '.caseworker-probe', 'src/.caseworker-probe'].filter(Boolean);
-  for (const p of cands) if (!matchesAny(p, cfg.docs_only_paths)) return p;
-  return null;
-}
-
-/** 글롭 하나에서 그 글롭에 맞는 구체 경로 하나를 만든다(`**`→probe 디렉터리, `*`→probe). 못 만들면 null. */
-function globToProbePath(glob) {
-  const p = String(glob).replace(/\*\*\//g, 'probe/').replace(/\/\*\*$/, '/probe.txt').replace(/\*\*/g, 'probe').replace(/\*/g, 'probe').replace(/[?{}[\]!]/g, '');
-  const rel = p.replace(/^\.\//, '');
-  return rel && matchesAny(rel, [glob]) ? rel : null;
-}
-
-function runHook(dir, op = 'commit', toolName = 'Bash') {
-  const command = op === 'push' ? 'git push -u origin HEAD' : 'git commit -m probe';
-  const event = JSON.stringify({ tool_name: toolName, tool_input: { command }, cwd: dir });
-  const r = run(NODE, [join(HERE, 'commit-gate.mjs')], { cwd: dir, input: event });
-  const out = r.out.trim();
-  let decision = 'pass', reason = r.err.trim();
-  if (out) {
-    try {
-      const j = JSON.parse(out);
-      if (j.hookSpecificOutput?.permissionDecision === 'deny') { decision = 'deny'; reason = j.hookSpecificOutput.permissionDecisionReason; }
-      else if (j.systemMessage) { decision = 'warn'; reason = j.systemMessage; }
-    } catch { reason = out.slice(0, 200); }
-  }
-  const m = new RegExp(`git ${op}: ([A-Z_]+) —`).exec(reason);
-  return { decision, code: m ? m[1] : 'UNKNOWN', reason };
-}
-
-/** protect-gate.mjs 에 Edit 이벤트를 넣어 보호 파일 편집이 막히는지 실측한다. */
-function runProtectHook(dir, filePath, toolName = 'Edit') {
-  const event = JSON.stringify({ tool_name: toolName, tool_input: { file_path: join(dir, filePath), old_string: 'a', new_string: 'b' }, cwd: dir });
-  const r = run(NODE, [join(HERE, 'protect-gate.mjs')], { cwd: dir, input: event });
-  const out = r.out.trim();
-  let decision = 'pass', reason = r.err.trim();
-  if (out) {
-    try {
-      const j = JSON.parse(out);
-      if (j.hookSpecificOutput?.permissionDecision === 'deny') { decision = 'deny'; reason = j.hookSpecificOutput.permissionDecisionReason; }
-      else if (j.systemMessage) { decision = 'warn'; reason = j.systemMessage; }
-    } catch { reason = out.slice(0, 200); }
-  }
-  const m = /: ([A-Z_]+) —/.exec(reason);
-  return { decision, code: decision === 'pass' ? 'OK' : (m ? m[1] : 'UNKNOWN'), reason };
-}
-
 function cmdInject() {
   const cfgPath = join(cwd, CONFIG_REL);
   if (!existsSync(cfgPath)) die(`${CONFIG_REL} 이 없다 — setup write 를 먼저 할 것`);
@@ -670,80 +617,13 @@ function cmdInject() {
   const clone = makeProbeClone(cwd);
   if (!clone.ok) emit({ root: cwd, clone: false, reason: clone.reason, cases: [] }, 1, [`[setup] 위반 주입 불가 — ${clone.reason}`]);
 
-  const cases = [];
-  const record = (name, expected, got, extra = {}) => cases.push({ case: name, expected, got, ok: got === expected, ...extra });
-  try {
-    const probe = probeFile(cfg);
-    const branch = probeBranch(cfg);
-    if (!probe) { record('branch-pattern', 'BRANCH_PATTERN', 'INCONCLUSIVE', { detail: 'docs_only_paths 밖의 프로브 파일 경로를 만들 수 없다' }); }
-    if (!branch) { record('commit-without-gate', 'NO_GATE', 'INCONCLUSIVE', { detail: 'branch_pattern 에 맞는 이슈 브랜치 이름을 만들 수 없다' }); }
-    if (probe && branch) {
-      const write = text => { mkdirSync(dirname(join(clone.dir, probe)), { recursive: true }); writeFileSync(join(clone.dir, probe), text, 'utf8'); };
-
-      // (a) 패턴 밖 브랜치에서 코드 커밋 → BRANCH_PATTERN deny
-      run('git', ['checkout', '-q', '-b', 'caseworker-probe-outside'], { cwd: clone.dir });
-      write('probe a\n');
-      run('git', ['add', '-A'], { cwd: clone.dir });
-      const a = runHook(clone.dir);
-      record('branch-pattern', 'BRANCH_PATTERN', a.code, { decision: a.decision });
-
-      // (b) 이슈 브랜치 + 상태 JSON + 게이트 기록 없음 → NO_GATE deny
-      run('git', ['checkout', '-q', '-b', branch], { cwd: clone.dir });
-      const slug = branch.replace(/[\/\\]/g, '-');
-      const sPath = statePath(cfg, clone.dir, slug);
-      writeState(sPath, newState(branch, [`${cfg.issue_prefix}-1`]));
-      const b = runHook(clone.dir);
-      record('commit-without-gate', 'NO_GATE', b.code, { decision: b.decision });
-
-      // (b') 같은 상태에서 PowerShell 툴로 커밋 → 같은 NO_GATE deny. 한 셸만 보는 훅은 다른 셸로 그냥 뚫린다(존재 ≠ 실효)
-      const bp = runHook(clone.dir, 'commit', 'PowerShell');
-      record('powershell-commit-without-gate', 'NO_GATE', bp.code, { decision: bp.decision });
-
-      // (c) gate.mjs --commit 실행 후 → 통과(OK). 프로젝트 게이트 명령이 실제로 실패하면 GATE_FAIL 이 나온다.
-      const g = run(NODE, [join(HERE, 'gate.mjs'), '--commit', '--json', '--cwd', clone.dir], { cwd: clone.dir });
-      let gateNote = null;
-      if (g.status !== 0) gateNote = (g.err.trim().split('\n').filter(l => /FAIL|오류|실패/.test(l)).pop() ?? `gate exit ${g.status}`).slice(0, 200);
-      const st = readState(sPath);
-      if (st?.gate?.tree) {
-        st.review = { tree: st.gate.tree, files: [], codex: 'skipped', lanes: 0, findings: 0, blockers_open: 0, round: 1, delta_passes: 0, at: new Date().toISOString() };
-        writeState(sPath, st);
-      }
-      const c = runHook(clone.dir);
-      record('commit-after-gate', 'OK', c.code, { decision: c.decision, detail: gateNote });
-
-      // (d) 경량 게이트만 통과한 상태의 push → GATE_LEVEL deny. push 판정은 **커밋된** 변경을 보므로 clone 안에서 실제로 커밋한다.
-      if (c.code === 'OK') {
-        const commit = run('git', ['commit', '-q', '-m', 'caseworker probe'], { cwd: clone.dir });
-        if (commit.status !== 0) record('push-without-full-gate', 'GATE_LEVEL', 'INCONCLUSIVE', { detail: `clone 안 커밋 실패: ${commit.err.trim().slice(0, 160)}` });
-        else {
-          const d = runHook(clone.dir, 'push');
-          record('push-without-full-gate', 'GATE_LEVEL', d.code, { decision: d.decision });
-        }
-      } else record('push-without-full-gate', 'GATE_LEVEL', 'INCONCLUSIVE', { detail: '커밋 게이트가 통과하지 못해 push 축을 볼 수 없다' });
-    }
-
-    // (e) 보호 파일 편집 → PROTECTED deny. protected 가 비어 있으면 첫 글롭을 임시로 심어 훅 자체의 실효를 본다(설정은 clone 안에서만 바뀐다).
-    {
-      const globs = Array.isArray(cfg.protected) && cfg.protected.length ? cfg.protected : null;
-      const probeGlob = globs ? globs[0] : '.caseworker-protected/**';
-      const probePath = globs ? globToProbePath(globs[0]) : '.caseworker-protected/probe.txt';
-      if (!probePath) record('protected-file-edit', 'PROTECTED', 'INCONCLUSIVE', { detail: `protected 첫 글롭(${globs[0]})에서 파일 경로를 만들 수 없다` });
-      else {
-        if (!globs) {
-          const cloneCfgPath = join(clone.dir, CONFIG_REL);
-          const raw = JSON.parse(readFileSync(cloneCfgPath, 'utf8'));
-          raw.protected = [probeGlob];
-          writeFileSync(cloneCfgPath, JSON.stringify(raw, null, 2) + '\n', 'utf8');
-        }
-        const e = runProtectHook(clone.dir, probePath);
-        record('protected-file-edit', 'PROTECTED', e.code, { decision: e.decision, detail: globs ? null : `protected 가 비어 있어 임시 글롭 ${probeGlob} 으로 실측 — 프로젝트에 실제 보호 글롭을 심을 것` });
-      }
-    }
-  } finally { dropProbeClone(clone.dir); }
+  // 케이스 본체(보호 파일 편집 (e) 포함)는 lib/inject.mjs — Codex 판은 생성기가 이 파일들을 경로만 바꿔 싣는다
+  let cases;
+  try { cases = injectCases(cfg, clone.dir); } finally { dropProbeClone(clone.dir); }
 
   const bad = cases.filter(c => !c.ok);
   emit({ root: cwd, clone: true, mode: cfg.mode, cases, ok: bad.length === 0 }, bad.length ? 1 : 0,
-    cases.map(c => `${c.ok ? 'OK  ' : 'FAIL'} ${c.case.padEnd(22)} 기대 ${c.expected} · 실측 ${c.got}${c.detail ? ` (${c.detail})` : ''}`));
+    cases.map(c => `${c.ok ? 'OK  ' : 'FAIL'} ${c.case.padEnd(30)} 기대 ${c.expected} · 실측 ${c.got}${c.detail ? ` (${c.detail})` : ''}`));
 }
 
 // ================================================================= 진입점

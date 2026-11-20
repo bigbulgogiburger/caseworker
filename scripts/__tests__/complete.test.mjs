@@ -1,5 +1,6 @@
 // A6 통합 테스트 — 실제 임시 git 저장소 + bare origin 에서 issue-complete.mjs 를 돌린다.
 // 통과 경로만이 아니라 **거부 경로마다 위반을 주입**해 그 코드가 실제로 발화하는지 본다(존재 ≠ 실효).
+import './fixtures/no-queue.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, mkdirSync, readFileSync, existsSync, readdirSync } from 'node:fs';
@@ -7,7 +8,7 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { newState, writeState, readState } from '../lib/config.mjs';
+import { newState, writeState, readState, latestArchivedState } from '../lib/config.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPTS = join(HERE, '..');
@@ -158,6 +159,18 @@ test('(d) 전부 갖추고 --dry-run → exit 0 · 파일 불변 · push 없음'
   assert.equal(readFileSync(stateFile(dir), 'utf8'), before, 'dry-run 은 상태 JSON 을 건드리지 않는다');
   assert.ok(!existsSync(archiveDir(dir)), 'dry-run 은 archive 디렉토리도 만들지 않는다');
   assert.equal(sh('git', ['rev-parse', '--verify', '-q', 'refs/heads/feat/ABC-1'], bare).status, 1, 'dry-run 은 push 하지 않는다');
+
+  // 대기열에서 기다린 게이트 — 돈 시간과 기다린 시간이 댓글에 따로 보인다. 줄을 서지 않았으면 대기 문구가 없다
+  // 마감 댓글은 트래커 op(comment)의 본문이다 — dry-run 은 op 를 실행하지 않고 계획만 싣는다
+  const commentOf = o => o.tracker.ops.find(x => x.op === 'comment').text;
+  assert.equal(j.tracker.applied, false, 'dry-run 은 트래커 op 를 실행하지 않는다');
+  assert.ok(!commentOf(j).includes('대기'), commentOf(j));
+  assert.equal(j.summary.timing.gate_queue_wait_s, null);
+  const st = readState(stateFile(dir)); st.gate.queue_wait_s = 754; writeState(stateFile(dir), st);
+  const w = out(complete(dir, '--dry-run'));
+  assert.match(commentOf(w), /전량 게이트 [\dhms. ]+ \+ 대기 13m\)/, commentOf(w));
+  assert.equal(w.summary.timing.gate_queue_wait_s, 754);
+  assert.equal(w.summary.gate.queue_wait_s, 754);
 });
 
 test('(e) 실행 → origin 브랜치 · archive 파일 · 원래 상태 파일 삭제 · code OK · jira.comment 에 브랜치명', () => {
@@ -196,7 +209,7 @@ test('(e) 실행 → origin 브랜치 · archive 파일 · 원래 상태 파일 
   const comment = cm.text;
   assert.ok(comment.includes('feat/ABC-1'), comment);
   assert.ok(comment.includes('be(') && comment.includes('fe('), `스택별 분모: ${comment}`);
-  assert.ok(comment.includes('프로브 1/1 PASS') && comment.includes('사람 확인 1건 SKIPPED'), comment);
+  assert.ok(comment.includes('- DoD: 프로브 1/1 PASS · 사람 확인 0/1 확인(미확인 D2)'), comment);
   assert.ok(comment.includes('라운드 2') && comment.includes('델타 패스 1') && comment.includes('ok(120s)'), comment);
   assert.ok(comment.includes('main 머지는 사람이'), comment);
   assert.ok(comment.includes('- 소요: 총'), `소요 시간 줄이 댓글에 남는다: ${comment}`);
@@ -300,4 +313,24 @@ test('리뷰가 낡으면 REVIEW_STALE (게이트만 다시 돌려서는 통과�
   assert.equal(out(r).code, 'REVIEW_STALE');
   addReview(dir); // 델타 패스 기록
   assert.equal(complete(dir, '--dry-run').status, 0);
+});
+
+test('latestArchivedState — 그 slug 의 상태 아카이브만 고른다: 함께 옮긴 사이드카(….plan.json)와 이름이 그 slug 로 시작하는 다른 이슈(다중 키)의 아카이브는 고르지 않는다 · 같은 분에 둘이면 번호가 큰 쪽', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cw-archive-'));
+  const cfg = { runtime_dir: '.claude/runtime' };
+  const arch = archiveDir(dir);
+  assert.equal(latestArchivedState(cfg, dir, 'feat-HX-a3f8'), null, '아카이브 폴더가 없으면 null');
+  mkdirSync(arch, { recursive: true });
+  const put = name => writeFileSync(join(arch, name), '{}\n');
+  // 다른 이슈의 것만 있을 때 — 다중 키 브랜치(feat/HX-a3f8-b2c4)와 그 사이드카, 숫자 키의 형제(feat/ABC-1-2)
+  for (const n of ['feat-HX-a3f8-b2c4-20261105-1012.json', 'feat-HX-a3f8-b2c4-20261105-1012.plan.json', 'feat-ABC-1-2-20261105-1012.json']) put(n);
+  assert.equal(latestArchivedState(cfg, dir, 'feat-HX-a3f8'), null, '다중 키 형제의 아카이브를 이 이슈의 것으로 읽으면 안 된다');
+  assert.equal(latestArchivedState(cfg, dir, 'feat-ABC-1'), null);
+  assert.equal(latestArchivedState(cfg, dir, 'feat-HX-a3f8-b2c4'), '.claude/runtime/issues/archive/feat-HX-a3f8-b2c4-20261105-1012.json', '사이드카(.plan.json)가 아니라 상태 파일');
+  // 자기 아카이브가 생기면 그것 — 사이드카는 이름순으로 상태보다 뒤에 오지만 고르지 않는다
+  for (const n of ['feat-HX-a3f8-20261101-0900.json', 'feat-HX-a3f8-20261101-0900.plan.json', 'feat-HX-a3f8-20261101-0900.review.json']) put(n);
+  assert.equal(latestArchivedState(cfg, dir, 'feat-HX-a3f8'), '.claude/runtime/issues/archive/feat-HX-a3f8-20261101-0900.json');
+  // 다시 시작해 다시 마감한 것 — 더 늦은 시각이 이기고, 같은 분이면 번호(-2)가 붙은 쪽이 나중이다
+  for (const n of ['feat-HX-a3f8-20261103-1500.json', 'feat-HX-a3f8-20261103-1500-2.json', 'feat-HX-a3f8-20261103-1500-2.plan.json']) put(n);
+  assert.equal(latestArchivedState(cfg, dir, 'feat-HX-a3f8'), '.claude/runtime/issues/archive/feat-HX-a3f8-20261103-1500-2.json');
 });

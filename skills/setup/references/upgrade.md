@@ -44,6 +44,8 @@
 | 트래커 = Jira 고정 | 트래커 = 어댑터(`trackers/<name>/adapter.mjs`) — 기본 `local`(파일, 의존성 0) · `jira` 는 router 어댑터 하나. 바꾸려면 SKILL.md §1b | 사람(선택) |
 | `.claude/settings.json` `enabledPlugins` 의 `jira-harness` | 끄고 `caseworker` 를 켠다 — **둘을 같이 켜면 PreToolUse 훅이 둘 다 발화해 같은 커밋을 이중 판정한다** | 사람(필수) |
 | `.claude/runtime/issues/<slug>.json`·`runtime/` 전부 | **무변경** — 같은 경로·같은 스키마. 옮기지도 지우지도 않는다 | — |
+| `stacks.<name>.dod_tests`(DoD `tests` 항목의 러너 어댑터) | 그대로 받는다 — 정식 자리는 `stacks.<name>.related.adapter`(+`run`·`reports`). 둘 다 있으면 `related` 가 먼저다 | 사람(선택) |
+| 하위이슈 확장(`subtasks.match` · `issue-subtasks.mjs` · `issue-start --group`) | 들여오지 않았다 — 트래커 응답 모양에 묶인 기능이라 코어 밖이다. `--group` 은 알 수 없는 옵션(exit 2)으로 거부된다. 하위 이슈는 키로 직접 준다(local 은 `HX-a3f8.1`) | 사람 |
 | `/jira-harness:issue`·`/jira-harness:setup` · stderr `[jira-harness] …` · `JIRA_HARNESS_*` 환경변수 | `/caseworker:issue`·`/caseworker:setup` · `[caseworker] …` · `CASEWORKER_*` | 플러그인 |
 
 전환 직후의 **같은 세션**에서는 훅도 스킬 이름도 새 플러그인 것이 안 잡힌다 — 새 세션에서 §4 주입을 다시 돌려 실효를 확인한다.

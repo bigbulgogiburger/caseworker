@@ -1,5 +1,6 @@
 // setup.mjs 통합 테스트 — 임시 git 저장소(gradle + npm 모노레포 흉내)에서 detect·write·check·upgrade·inject 를 실제로 돌린다.
 // 거부 케이스(스키마 위반 · 절대 경로 · diff 덮어쓰기 거부 · 게이트 명령 실패 주입)를 반드시 포함한다 — "존재 ≠ 실효".
+import './fixtures/no-queue.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, existsSync, statSync } from 'node:fs';
@@ -79,12 +80,16 @@ test('detect: 모노레포 루트+1단계 하위에서 gradle·npm 스택을 찾
   assert.equal(stacks.backend.build, './gradlew build -x test');
   assert.equal(stacks.backend.test, './gradlew test');
   assert.equal(stacks.backend.lint, null, 'gradle lint 는 추측하지 않는다');
+  assert.deepEqual(stacks.backend.related, { adapter: 'gradle-junit', run: './gradlew test' }, '러너 어댑터는 related 자리에 — DoD tests 배치·--try·관련 테스트가 같이 쓴다');
+  assert.ok(!('dod_tests' in stacks.backend), 'dod_tests 는 jira-harness v3 호환 자리라 새 제안에 쓰지 않는다');
 
   assert.equal(stacks.frontend.dir, 'frontend');
   assert.equal(stacks.frontend.lint, 'npm run lint');
   assert.equal(stacks.frontend.build, 'npm run build');
   assert.equal(stacks.frontend.test, 'npx vitest run', 'vitest 는 npm run test 가 아니라 직접 실행');
   assert.equal(stacks.frontend.compile, null, 'typecheck 스크립트가 없으면 compile 은 비운다');
+  assert.deepEqual(stacks.frontend.related, { adapter: 'vitest', run: 'npx vitest run' });
+  assert.ok(!('dod_tests' in stacks.frontend));
 
   assert.equal(suggested.version, 4);
   assert.equal(suggested.mode, 'auto');
@@ -115,6 +120,23 @@ test('detect: 패키지 매니저·기존 harness.json·브랜치에서 접두�
   assert.ok(r.value.suggested.branch_pattern.includes('(?<keys>XYZ-'));
   assert.ok(!r.value.unknown.includes('issue_prefix'));
   assert.equal(r.value.existing.issue_prefix, 'ABC', '기존 설정은 그대로 돌려준다');
+});
+
+test('detect → write: 접두사만 채운 제안(related.adapter · tracker · protected 포함)이 스키마를 통과하고 local 키 브랜치를 받는다', () => {
+  const dir = makeRepo();
+  const d = setupJson(dir, 'detect');
+  assert.equal(d.status, 0, d.stderr);
+  const { suggested } = d.value;
+  assert.equal(suggested.stacks.backend.related.adapter, 'gradle-junit');
+  assert.equal(suggested.stacks.frontend.related.adapter, 'vitest');
+  assert.deepEqual(suggested.protected, []);
+  const cfg = { ...suggested, issue_prefix: 'HX', branch_pattern: suggested.branch_pattern.replace('???', 'HX') };
+  const w = setupJson(dir, 'write', '--config', writeConfigFile(dir, cfg));
+  assert.equal(w.status, 0, JSON.stringify(w.value) + w.stderr);
+  const re = new RegExp(cfg.branch_pattern);
+  assert.equal(re.exec('feat/HX-a3f8')?.groups.keys, 'HX-a3f8', 'local 해시 키 브랜치');
+  assert.equal(re.exec('feat/HX-a3f8.1-sub')?.groups.keys, 'HX-a3f8.1', 'local 하위 키 브랜치');
+  assert.equal(re.exec('feat/HX-12')?.groups.keys, 'HX-12', 'local 순번 키 브랜치');
 });
 
 // ---------------------------------------------------------------- write
@@ -408,6 +430,18 @@ test('inject 위반 주입: 게이트 명령이 실패하면 (c) 가 GATE_FAIL �
   assert.equal(byCase['commit-after-gate'].ok, false);
   assert.equal(byCase['commit-after-gate'].got, 'GATE_FAIL', JSON.stringify(byCase['commit-after-gate']));
   assert.equal(byCase['push-without-full-gate'].got, 'INCONCLUSIVE', '커밋 축이 막혀 있으면 push 축은 "미확인" 으로 남긴다');
+});
+
+test('inject: 프로브 브랜치를 못 만들어도 보호 파일 축은 따로 잰다 — 설정된 protected 글롭에서 경로를 만들어 PROTECTED', () => {
+  const dir = makeRepo();
+  // 키 본문이 hex 4자뿐이라 프로브 브랜치(<접두사>-1)가 패턴에 안 맞는다 → 커밋·push 케이스는 INCONCLUSIVE 로 빠진다
+  writeJson(join(dir, '.claude/harness.json'), validConfig({ branch_pattern: '^(feat|fix)/(?<keys>ABC-[0-9a-f]{4})$', protected: ['backend/src/test/**'] }));
+  const r = setupJson(dir, 'inject');
+  const byCase = Object.fromEntries(r.value.cases.map(c => [c.case, c]));
+  assert.equal(byCase['commit-without-gate'].got, 'INCONCLUSIVE', JSON.stringify(r.value.cases));
+  assert.equal(byCase['protected-file-edit'].got, 'PROTECTED', JSON.stringify(byCase['protected-file-edit']));
+  assert.equal(byCase['protected-file-edit'].decision, 'deny');
+  assert.equal(byCase['protected-file-edit'].detail, null, '실제 글롭으로 쟀으면 임시 글롭 안내가 없다');
 });
 
 test('inject: 커밋 0건 저장소는 clone 불가를 그대로 보고한다', () => {

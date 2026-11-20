@@ -12,6 +12,7 @@ import { trackerName, trackerConfig } from './lib/tracker.mjs';
 import { fingerprintTree } from './lib/tree.mjs';
 import { treeAccepted } from './lib/gate-core.mjs';
 import { gateOverall } from './lib/herdr.mjs';
+import { isHumanDod } from './lib/plan-check.mjs';
 
 export const BRIEF_MAX = 3500;
 const argv = process.argv.slice(2);
@@ -39,9 +40,12 @@ export function buildBrief(cwd) {
   L.push(`[caseworker] 브랜치 ${branch ?? '(detached)'} · 트래커 ${trackerName(cfg)} · mode ${cfg.mode}`);
   const parsed = branch ? parseBranch(branch, cfg) : null;
   if (!parsed) {
-    L.push(branch === cfg.default_branch
-      ? `기본 브랜치다 — 이슈를 잡으려면 /caseworker:issue <KEY> (${cfg.branch_template} 브랜치를 새로 만든다)`
-      : `이슈 브랜치 패턴 밖 — 채택하려면 /caseworker:issue <KEY> --adopt`);
+    // issue_worktree: always 면 시작이 지금 트리를 바꾸지 않고 작업트리를 판다 — issue-start --status 의 next 와 같은 말을 한다
+    L.push(cfg.issue_worktree === 'always'
+      ? `${branch === cfg.default_branch ? '기본 브랜치다' : '이슈 브랜치 패턴 밖'} — 이슈를 잡으려면 /caseworker:issue <KEY> (작업트리에 ${cfg.branch_template} 브랜치를 새로 만든다 — 이 트리는 그대로)${branch === cfg.default_branch ? '' : ' · 이 브랜치를 채택하려면 --adopt'}`
+      : branch === cfg.default_branch
+        ? `기본 브랜치다 — 이슈를 잡으려면 /caseworker:issue <KEY> (${cfg.branch_template} 브랜치를 새로 만든다)`
+        : `이슈 브랜치 패턴 밖 — 채택하려면 /caseworker:issue <KEY> --adopt`);
   } else {
     const sPath = statePath(cfg, root, parsed.slug ?? branchSlug(branch));
     const st = readState(sPath);
@@ -53,7 +57,8 @@ export function buildBrief(cwd) {
       const gate = st.gate ? `${st.gate.level ?? '?'} ${gateOverall(st.gate)}${fresh(st.gate.tree) ? '(신선)' : '(낡음 — 재실행 필요)'}` : '없음';
       const review = st.review ? `r${st.review.round ?? '?'} blocker ${st.review.blockers_open ?? '?'}${fresh(st.review.tree) ? '(신선)' : '(낡음)'}` : '없음';
       L.push(`키 ${st.keys.join(', ')} · stage ${st.stage} · 게이트 ${gate} · 리뷰 ${review}`);
-      const humans = (st.dod ?? []).filter(d => d.human && d.last !== 'PASS').map(d => d.id);
+      // 사람 확인은 게이트·마감과 같은 기준(isHumanDod: human 이거나 probe·tests 가 모두 없다)으로 센다
+      const humans = (st.dod ?? []).filter(d => isHumanDod(d) && d.last !== 'PASS').map(d => d.id);
       if (humans.length) L.push(`사람 확인 DoD 미완: ${humans.join(', ')}`);
       const dec = (st.decisions ?? []).slice(-3);
       if (dec.length) L.push(`최근 결정: ${dec.map(d => `${d.q ?? '?'} → ${d.a ?? '?'}`.slice(0, 80)).join(' / ')}`);

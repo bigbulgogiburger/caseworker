@@ -1,11 +1,11 @@
 // related-tests.mjs — 관련 테스트 게이트(`gate.mjs --related`)가 스택마다 돌릴 테스트를 고른다.
 //
 // 왜: 이슈마다 전체 테스트를 돌리면 1만 건짜리 스위트가 한 시간씩 걸리고, 부하·공유 자원 때문에 이슈와 무관하게 깨진다
-//     (2026-11 stanley-cs STD-1900: 권한 3줄 변경이 전량 게이트 6회 · 15시간 동안 머지되지 못했다 — 실패는 전부 환경 요인).
+//     (jira-harness 3.10.0 실측: 권한 3줄 변경이 전량 게이트 6회 · 15시간 동안 머지되지 못했다 — 실패는 전부 환경 요인).
 //     업계 관행(Google TAP presubmit · Gradle Predictive Test Selection · CI "커밋 단계 10분")도 커밋 전에는 영향받는 테스트만,
 //     전체는 머지 뒤 한 번이다. 전체 스위트는 `gate.mjs --main`(기본 브랜치에서 여러 이슈를 머지한 뒤 1회)이 돈다.
 //
-// 선택 규칙(어댑터 = stacks.<name>.dod_tests.adapter):
+// 선택 규칙(어댑터 = stacks.<name>.related.adapter — 없으면 jira-harness v3 설정의 dod_tests.adapter · lib/dod-tests.mjs relatedAdapter):
 //   gradle-junit  ① 바뀐 테스트 파일(이름이 Test/Tests/IT 로 끝남) 그 자체 ② 바뀐 소스 파일(.java/.kt)의 단순 클래스명이
 //                 단어 단위로 등장하는 테스트 파일. FQCN 은 테스트 루트 기준 경로에서 만든다. `--tests '<FQCN>'` 로 돈다.
 //   vitest        `vitest related --run <바뀐 파일…>` — vitest 가 import 그래프로 고른다(바뀐 spec 파일 자신도 포함).
@@ -119,7 +119,7 @@ export function relatedCommand({ adapter, run, select, related = {} }) {
   if (related.command) return related.command.replace('{files}', select.map(shq).join(' '));
   if (adapter === 'gradle-junit') return `${run} ${select.map(p => `--tests ${shq(p)}`).join(' ')}`;
   if (adapter === 'vitest') {
-    if (!/\bvitest\s+run\b/.test(run)) throw new Error(`dod_tests.run(${run}) 에 "vitest run" 이 없어 related 명령을 만들 수 없다 — stacks.<name>.related.command 에 "{files}" 자리를 넣어 줄 것`);
+    if (!/\bvitest\s+run\b/.test(run)) throw new Error(`러너 어댑터의 run(${run}) 에 "vitest run" 이 없어 related 명령을 만들 수 없다 — stacks.<name>.related.command 에 "{files}" 자리를 넣어 줄 것`);
     return `${run.replace(/\bvitest\s+run\b/, 'vitest related --run --passWithNoTests')} ${select.map(shq).join(' ')}`;
   }
   throw new Error(`알 수 없는 어댑터: ${adapter}`);

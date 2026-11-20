@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // issue-complete.mjs — 이슈 마감. 훅과 **같은 판정**(lib/gate-core)으로 전량 게이트·리뷰 신선도·작업트리 clean 을 다시 보고,
-// 통과할 때만 push → 상태 JSON 아카이브 → Jira 전이·마감 댓글 본문을 돌려준다.
-//   ⚠ 이 스크립트는 Jira 를 부르지 않는다. MCP 콜은 라우터(skills/issue)가 출력의 jira.{transition,comment} 로 한다.
+// 통과할 때만 push → 상태 JSON 아카이브 → 트래커 전이·마감 댓글(op)을 실행하거나 돌려준다.
+//   ⚠ 이 스크립트는 네트워크 트래커를 부르지 않는다. direct 어댑터(local 등)의 op 는 여기서 실행하고, router 어댑터(jira 등)의 op 는
+//     출력의 tracker.ops 로 넘겨 라우터(skills/issue)가 MCP 로 한다(trackers/_contract.md).
 //   ⚠ main 머지는 하지 않는다 — 자동 머지 금지(사람이 한다).
 //
 // 사용: node scripts/issue-complete.mjs [--dry-run] [--no-push] [--cwd <dir>] [--json]
@@ -15,6 +16,7 @@ import { fingerprintTree } from './lib/tree.mjs';
 import { treeAccepted, sha256File, REQUIRED_KEYS, pushLevels, pushGateCommand } from './lib/gate-core.mjs';
 import { loadTracker, runPhaseOps } from './lib/tracker.mjs';
 import { herdrPing } from './lib/herdr.mjs';
+import { isAssumption, isHumanDod } from './lib/plan-check.mjs';
 
 // ---------- 인자 ----------
 const argv = process.argv.slice(2);
@@ -130,20 +132,32 @@ if (existsSync(claudeMd) && maxLines != null) {
 
 // ---------- 요약·마감 댓글 ----------
 const dod = state.dod ?? [];
-const probes = dod.filter(d => d.probe && !d.human);
-const humans = dod.filter(d => d.human || !d.probe);
+// 사람 확인은 게이트와 같은 기준(isHumanDod: human 이거나 probe·tests 가 모두 없다)으로 센다 — 「probe 가 없으면 사람 확인」으로 세면 tests 항목이 섞인다
+const humans = dod.filter(isHumanDod);
+const testItems = dod.filter(d => d.tests && !isHumanDod(d));
+const probes = dod.filter(d => d.probe && !d.tests && !isHumanDod(d));
 const probePass = probes.filter(d => d.last === 'PASS').length;
+const testPass = testItems.filter(d => d.last === 'PASS').length;
+const humanDone = humans.filter(d => d.last === 'PASS');
 const humanPending = humans.filter(d => d.last !== 'PASS').map(d => d.id);
+const dodParts = [
+  probes.length ? `프로브 ${probePass}/${probes.length} PASS` : null,
+  testItems.length ? `테스트 항목 ${testPass}/${testItems.length} PASS` : null,
+  humans.length ? `사람 확인 ${humanDone.length}/${humans.length} 확인${humanPending.length ? `(미확인 ${humanPending.join(', ')})` : ''}` : null,
+].filter(Boolean).join(' · ') || '항목 없음';
+const humanEvidenceLines = humanDone.map(d => `  - ${d.id}: ${d.evidence ?? '(근거 기록 없음)'}`);
+const assumptions = (state.decisions ?? []).filter(isAssumption).map(d => ({ q: d.q, a: d.a, at: d.at ?? null }));
 
 const stackLine = Object.entries(g.stacks ?? {})
   .map(([name, steps]) => `${name}(${Object.entries(steps).map(([k, v]) => `${k} ${v}`).join(' · ')})`)
   .join(' / ');
 const resultLine = GATE_KEYS.map(k => `${k} ${results[k] ?? 'NOT_RUN'}`).join(' · ');
+const dodTestItems = testItems.length; // dod 게이트의 유일한 테스트 — 0 이면 댓글에 「검사 0」을 드러낸다
 
 const gateSummary = {
   level: g.level, tree: g.tree, at: g.at, results, stacks: g.stacks ?? null,
   dod: g.dod ?? null, dod_probe_pass: probePass, dod_probe_total: probes.length, dod_human: humans.length,
-  log: g.log ?? null, duration_s: g.duration_s ?? null, related: g.related ?? null,
+  log: g.log ?? null, duration_s: g.duration_s ?? null, queue_wait_s: g.queue_wait_s ?? null, related: g.related ?? null,
 };
 const reviewSummary = {
   tree: rv.tree, at: rv.at, round: rv.round ?? null, delta_passes: rv.delta_passes ?? 0,
@@ -163,32 +177,45 @@ const timing = {
   stage_offsets_s: Object.fromEntries(Object.entries(firstAt).filter(([k]) => k !== "start").map(([k, v]) => [k, secs(startAt, v)])),
   gate_commit_runs: hist.filter(h => h.stage === "gate" && /commit/.test(h.note ?? "")).length,
   gate_full_duration_s: g.duration_s ?? null, gate_level: g.level,
+  // 대기열에서 차례를 기다린 시간 — 게이트가 돈 시간(duration)과 따로 적는다. 합쳐 적으면 「게이트가 느리다」와 「줄이 길다」를 가를 수 없다
+  gate_queue_wait_s: g.queue_wait_s ?? null,
 };
+const waitNote = timing.gate_queue_wait_s >= 1 ? ` + 대기 ${fmtDur(Math.round(timing.gate_queue_wait_s))}` : '';
 const timingLine = startAt
-  ? `- 소요: 총 ${fmtDur(timing.total_s)} (start 기준 첫 도달 — ${Object.entries(timing.stage_offsets_s).map(([k, v]) => `${k} +${fmtDur(v)}`).join(" · ") || "단계 기록 없음"} · 커밋 게이트 ${timing.gate_commit_runs}회 · ${g.level === 'related' ? '관련 테스트' : '전량'} 게이트 ${fmtDur(timing.gate_full_duration_s)})`
+  ? `- 소요: 총 ${fmtDur(timing.total_s)} (start 기준 첫 도달 — ${Object.entries(timing.stage_offsets_s).map(([k, v]) => `${k} +${fmtDur(v)}`).join(" · ") || "단계 기록 없음"} · 커밋 게이트 ${timing.gate_commit_runs}회 · ${g.level === 'related' ? '관련 테스트' : g.level === 'dod' ? '경량+DoD' : '전량'} 게이트 ${fmtDur(timing.gate_full_duration_s)}${waitNote})`
   : null;
 
 const comment = [
   `${keys.length ? keys.join(', ') + ' ' : ''}구현을 마치고 브랜치 \`${branch}\` 를 원격에 올렸습니다.`,
+  // 사람이 정하지 않은 해석은 맨 위에 — 아래 수치보다 먼저 읽혀야 뒤집을 수 있다
+  ...(assumptions.length ? [`- 확인이 필요한 가정 ${assumptions.length}건(사람 결정 없이 고른 해석):`, ...assumptions.map(a => `  - ${a.q} → ${a.a}`)] : []),
   '',
   g.level === 'related'
     ? `- 게이트: 관련 테스트(related) · ${resultLine} · ${Object.entries(g.related ?? {}).map(([n, r]) => `${n} ${r.mode} 테스트 ${r.tests}건`).join(' / ') || '관련 스택 없음'} — 전체 스위트·build·extra 는 ${cfg.default_branch} 배치(gate.mjs --main)`
-    : `- 게이트: 전량(full) · ${resultLine}`,
+    : g.level === 'dod'
+      ? `- 게이트: 경량+DoD(dod) · ${resultLine} · DoD tests 항목 ${dodTestItems}건${dodTestItems ? '' : '(테스트 검사 0)'} — 테스트(관련·전체)·build·extra 는 ${cfg.default_branch} 배치(gate.mjs --main)에서 검증 예정`
+      : `- 게이트: 전량(full) · ${resultLine}`,
   stackLine ? `  - 스택별: ${stackLine}` : null,
-  `- DoD: 프로브 ${probePass}/${probes.length} PASS · 사람 확인 ${humans.length}건 SKIPPED${humanPending.length ? ` (미확인 ${humanPending.join(', ')})` : ''}`,
+  `- DoD: ${dodParts}`,
+  ...humanEvidenceLines,
   `- 리뷰: 라운드 ${reviewSummary.round ?? '?'} · 델타 패스 ${reviewSummary.delta_passes} · codex ${reviewSummary.codex} · 확정 blocker ${reviewSummary.blockers_open}건`,
   timingLine,
   `- main 머지는 사람이 합니다 — 자동 머지하지 않습니다.`,
 ].filter(Boolean).join('\n');
 
 // 트래커 op — dry-run 은 계획만, 실행은 push·아카이브 뒤(트래커가 죽어도 마감은 되돌리지 않는다: 기록만 남긴다)
+// ctx.root 는 메인 저장소(configRoot)다 — 작업트리에서 마감해도 local 트래커의 기록은 메인 쪽에 남는다(trackers/_contract.md)
 const trackerCtx = { cfg, root: configRoot, now: nowIso(), branch };
 const trackerDirect = !!tracker.capabilities?.direct;
 const trackerPlan = {
   name: tracker.name, direct: trackerDirect, applied: false,
   ops: (tracker.planOps ? tracker.planOps('complete', keys, trackerCtx, { comment, branch }) : []).map(o => ({ ...o, via: trackerDirect ? 'script' : 'router' })),
 };
-const summary = { gate: gateSummary, review: reviewSummary, dod_human_pending: humanPending, timing };
+const summary = {
+  gate: gateSummary, review: reviewSummary, dod_human_pending: humanPending,
+  dod_human: humans.map(d => ({ id: d.id, last: d.last ?? null, evidence: d.evidence ?? null })),
+  assumptions, timing,
+};
 
 // ---------- 아카이브 경로 ----------
 const issuesDir = join(configRoot, cfg.runtime_dir, 'issues');
@@ -197,9 +224,11 @@ function archiveNames() {
   let name = `${parsed.slug}-${stamp()}`;
   let n = 1;
   while (existsSync(join(archiveDir, `${name}.json`))) name = `${parsed.slug}-${stamp()}-${++n}`;
-  // `<slug>.json` 은 상태 본체다 — 사이드카(`<slug>.plan.json` 꼴)만 고른다
+  // `<slug>.json` 은 상태 본체다 — 사이드카(`<slug>.plan.json` 꼴)만 고른다.
+  // 하위 키(local `HX-a3f8.1`)의 이슈는 slug 가 `<slug>.1` 이라 그 상태(`<slug>.1.json`)·사이드카(`<slug>.1.plan.json`)도 `<slug>.` 로 시작한다 —
+  // 점 뒤가 숫자 조각이면 다른 이슈의 파일이므로 집어 가지 않는다(사이드카 이름은 plan · review · lane-<이름> 처럼 글자로 시작한다)
   const sidecars = existsSync(issuesDir)
-    ? readdirSync(issuesDir).filter(f => f.startsWith(`${parsed.slug}.`) && f.endsWith('.json') && f !== `${parsed.slug}.json`)
+    ? readdirSync(issuesDir).filter(f => f.startsWith(`${parsed.slug}.`) && f.endsWith('.json') && f !== `${parsed.slug}.json` && !/^\d+\./.test(f.slice(parsed.slug.length + 1)))
     : [];
   return { name, sidecars };
 }
@@ -294,7 +323,7 @@ else {
   console.log(`  push     ${pushed ? `origin/${branch}` : '(생략 — --no-push)'}`);
   console.log(`  archive  ${archiveRel}${movedSidecars.length ? ` (+사이드카 ${movedSidecars.length})` : ''}`);
   console.log(`  gate     ${resultLine}`);
-  console.log(`  dod      프로브 ${probePass}/${probes.length} · 사람 확인 ${humans.length}건${humanPending.length ? ` (미확인 ${humanPending.join(', ')})` : ''}`);
+  console.log(`  dod      ${dodParts}`);
   console.log(`  review   r${reviewSummary.round ?? '?'} · 델타 ${reviewSummary.delta_passes} · codex ${reviewSummary.codex} · blocker ${reviewSummary.blockers_open}`);
   console.log(`  tracker  ${trackerOut.name} · ${trackerOut.applied ? `op ${trackerOut.ops.length}건 실행됨` : `op ${trackerOut.ops.length}건 — 라우터가 수행`}`);
   console.log(`  memory   후보 ${memoryCandidate} (승격은 사람)`);

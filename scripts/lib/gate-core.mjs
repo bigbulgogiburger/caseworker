@@ -13,14 +13,18 @@ const OK = new Set(['PASS', 'SKIPPED']);
 /** 게이트 단계별로 통과해야 하는 결과 키 — gate.mjs 의 overall 과 훅·마감 판정이 같은 표를 본다 */
 export const REQUIRED_KEYS = Object.freeze({
   commit: ['compile', 'lint'],
+  dod: ['compile', 'lint', 'dod'], // 테스트 선택 단계 없음 — 테스트는 DoD tests 항목뿐, 전체 검증은 기본 브랜치 배치(gate.mjs --main)
   related: ['compile', 'lint', 'test', 'dod'], // build·extra·전체 테스트는 기본 브랜치 배치(gate.mjs --main)
   full: ['compile', 'lint', 'build', 'test', 'extra', 'dod'],
   main: ['compile', 'lint', 'build', 'test', 'extra'],
 });
 
-/** push·complete 가 받아 주는 게이트 단계 — gate.push_level=related 면 관련 테스트 게이트도, 아니면 전량만 */
-export function pushLevels(cfg) { return cfg.gate?.push_level === 'related' ? ['related', 'full'] : ['full']; }
-export function pushGateCommand(cfg) { return cfg.gate?.push_level === 'related' ? 'gate.mjs --related' : 'gate.mjs --full'; }
+/** push 전제 게이트 단계(약한 것부터) — push_level 은 이 중 하나고, 그보다 강한 단계의 기록도 push·complete 가 받아 준다 */
+const PUSH_ORDER = ['dod', 'related', 'full'];
+function pushLevelOf(cfg) { const l = cfg.gate?.push_level; return PUSH_ORDER.includes(l) ? l : 'full'; }
+/** push·complete 가 받아 주는 게이트 단계 — push_level=dod 면 dod·related·full · related 면 related·full · 아니면 전량만 */
+export function pushLevels(cfg) { return PUSH_ORDER.slice(PUSH_ORDER.indexOf(pushLevelOf(cfg))); }
+export function pushGateCommand(cfg) { return `gate.mjs --${pushLevelOf(cfg)}`; }
 
 /** 훅이 판정하는 셸 툴. hooks/hooks.json 의 matcher 와 항상 같은 집합이어야 한다(gate.test 가 대조) — 한쪽만 보면 다른 쪽 셸로 커밋할 때 게이트가 아예 안 돈다. */
 export const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
@@ -126,20 +130,33 @@ export function decide(op, cwd, opts = {}) {
   }
 
   const tree = fingerprintTree({ cwd: root, base: op === 'commit' || afterCommit ? 'index' : 'HEAD', excludes: cfg.fingerprint_exclude });
+  const bad = judgeRecords({ state, tree, cfg, configRoot: proj.configRoot, root, deny, pushLike: op === 'push' });
+  if (bad) return bad;
+  return { decision: 'pass', code: 'OK', reason: recordsSummary(state) };
+}
 
+function recordsSummary(state) {
+  return `gate ${state.gate.level}@${state.gate.at} · review r${state.review.round ?? '?'}@${state.review.at}`;
+}
+
+/**
+ * 게이트·리뷰 기록이 이 트리를 대변하는가 — commit 과 push 가 같은 사다리를 쓴다. 통과면 null, 아니면 deny(code, reason) 의 결과.
+ * @param pushLike true 면 push 전제 게이트(gate.push_level 이상)와 그 단계의 필수 키 전부를 요구한다. false 면 경량(compile·lint).
+ */
+function judgeRecords({ state, tree, cfg, configRoot, root, deny, pushLike }) {
   // 게이트 기록
   const g = state.gate;
-  const need = op === 'commit' ? 'gate.mjs --commit' : pushGateCommand(cfg);
+  const need = pushLike ? pushGateCommand(cfg) : 'gate.mjs --commit';
   if (!g) return deny('NO_GATE', `게이트 기록 없음 — ${need} 를 먼저 실행할 것`);
-  if (op === 'push' && !pushLevels(cfg).includes(g.level)) return deny('GATE_LEVEL', `push 는 ${pushLevels(cfg).join('·')} 게이트가 필요하다(기록은 ${g.level}) — ${need}`);
+  if (pushLike && !pushLevels(cfg).includes(g.level)) return deny('GATE_LEVEL', `push 는 ${pushLevels(cfg).join('·')} 게이트가 필요하다(기록은 ${g.level}) — ${need}`);
   const gt = treeAccepted(g.tree, tree, cfg, root);
   if (!gt.ok) return deny('GATE_STALE', `게이트 기록 이후 코드가 바뀌었다(${gt.changed ? gt.changed.slice(0, 5).join(', ') : '트리 비교 불가'}) — ${need} 재실행`);
   const r = g.results ?? {};
-  // DoD 는 push 전제 게이트에서만 돈다 — 커밋은 compile·lint, push 는 그 기록 단계의 필수 키 전부(전량: build·test·extra·dod · 관련: test·dod)
-  const bad = (op === 'commit' ? REQUIRED_KEYS.commit : REQUIRED_KEYS[g.level] ?? REQUIRED_KEYS.full).filter(k => !OK.has(r[k] ?? 'NOT_RUN'));
+  // DoD 는 push 전제 게이트에서만 돈다 — 커밋은 compile·lint, push 는 그 기록 단계의 필수 키 전부(전량: build·test·extra·dod · 관련: test·dod · dod: dod)
+  const bad = (pushLike ? REQUIRED_KEYS[g.level] ?? REQUIRED_KEYS.full : REQUIRED_KEYS.commit).filter(k => !OK.has(r[k] ?? 'NOT_RUN'));
   if (bad.length) return deny('GATE_FAIL', `게이트 결과 미통과: ${bad.map(k => `${k}=${r[k] ?? 'NOT_RUN'}`).join(' · ')} — ${need}`);
   if (g.log) {
-    const logFile = join(proj.configRoot, g.log);
+    const logFile = join(configRoot, g.log);
     if (!existsSync(logFile)) return deny('GATE_LOG_MISSING', `게이트 로그가 없다(${g.log}) — ${need} 재실행`);
     if (g.log_sha256 && sha256File(logFile) !== g.log_sha256) return deny('GATE_LOG_MISMATCH', `게이트 로그 해시가 기록과 다르다(${g.log}) — ${need} 재실행`);
   }
@@ -150,8 +167,7 @@ export function decide(op, cwd, opts = {}) {
   const rt = treeAccepted(rv.tree, tree, cfg, root);
   if (!rt.ok) return deny('REVIEW_STALE', `리뷰 이후 바뀐 파일이 있다(${rt.changed ? rt.changed.slice(0, 5).join(', ') : '트리 비교 불가'}) — 델타 리뷰(verify --delta) 필요`);
   if ((rv.blockers_open ?? 0) > 0) return deny('REVIEW_BLOCKERS', `리뷰 blocker ${rv.blockers_open}건 미해소`);
-
-  return { decision: 'pass', code: 'OK', reason: `gate ${g.level}@${g.at} · review r${rv.round ?? '?'}@${rv.at}` };
+  return null;
 }
 
 // Bash 와 PowerShell 둘 다 본다 — PowerShell 의 `& git …`(호출 연산자)·`git.exe`·`if ($?) { git push }` 스크립트블록도 같은 op 다.
