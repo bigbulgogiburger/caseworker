@@ -114,6 +114,35 @@ export function selectRelated({ adapter, stackDir, files, related = {} }) {
   return { mode: 'selected', select, reason: `관련 테스트 클래스 ${select.length}개(바뀐 클래스 ${names.size}개 참조 + 바뀐 테스트)` };
 }
 
+/**
+ * 경로 → 명령 대응표(stacks.<name>.related.map)로 고른다 - 어댑터가 없는 러너(node:test 등)나 여러 명령으로 나눈 스위트용.
+ * map = [{paths: [스택 dir 기준 glob…], run: "<명령>" | ["<명령>"…]}] · run 이 빈 배열이면 「이 경로는 돌 시험이 없다」는 뜻이다.
+ * 모르면 좁히지 않는다: 표의 어느 줄에도 안 걸리는 변경 파일이 하나라도 있거나 fallback_full 에 걸리면 표의 명령을 **전부** 돈다.
+ * @returns {{mode:'selected'|'full'|'none', cmds:string[], select:string[], reason:string}} cmds = 돌릴 명령(표에 적힌 순서)
+ */
+export function selectByMap({ files, related, adapter = null }) {
+  const map = Array.isArray(related?.map) ? related.map : [];
+  const runs = e => [].concat(e?.run ?? []).map(c => String(c).trim()).filter(Boolean);
+  const all = [...new Set(map.flatMap(runs))];
+  const fallback = related.fallback_full ?? RELATED_DEFAULTS[adapter]?.fallback_full ?? [];
+  const rel = files.map(fwd);
+  const whole = why => ({ mode: 'full', cmds: all, select: all, reason: `${why} → 대응표의 명령 전부(${all.length}개)` });
+  const global = rel.filter(p => matchesAnyGlob(p, fallback));
+  if (global.length) return whole(`전역 파일 변경(${global.slice(0, 5).join(', ')})`);
+  if (!rel.length) return { mode: 'none', cmds: [], select: [], reason: '바뀐 파일이 없다' };
+  const picked = new Set();
+  const unmapped = [];
+  for (const p of rel) {
+    const hits = map.filter(e => matchesAnyGlob(p, Array.isArray(e?.paths) ? e.paths : []));
+    if (!hits.length) unmapped.push(p);
+    for (const e of hits) for (const c of runs(e)) picked.add(c);
+  }
+  if (unmapped.length) return whole(`대응표에 없는 경로(${unmapped.slice(0, 5).join(', ')}${unmapped.length > 5 ? ` 외 ${unmapped.length - 5}개` : ''})`);
+  const cmds = all.filter(c => picked.has(c));
+  if (!cmds.length) return { mode: 'none', cmds, select: cmds, reason: '바뀐 경로에 대응표가 정한 명령이 없다(run 이 빈 줄)' };
+  return { mode: 'selected', cmds, select: cmds, reason: `대응표로 고른 명령 ${cmds.length}개(표 전체 ${all.length}개 중)` };
+}
+
 /** 선택을 명령 한 줄로. vitest 는 `vitest run` 을 `vitest related --run` 으로 바꾼다(그 꼴이 아니면 related.command 가 필요). */
 export function relatedCommand({ adapter, run, select, related = {} }) {
   if (related.command) return related.command.replace('{files}', select.map(shq).join(' '));

@@ -6,7 +6,8 @@ description: >-
   구현(implement), Codex+워크플로 리뷰(verify), 컴파일·테스트 게이트(gate), 훅이 판정하는 commit/push,
   마감(complete: push·wiki·트래커 전이).
   사용자가 "/caseworker:issue KEY", "KEY 시작/착수/잡아줘", "이어서 해줘", "계획 세워줘", "리뷰 돌려줘",
-  "게이트/테스트 돌려줘", "커밋해줘", "push 해줘", "마무리/QA 넘겨줘/완료 처리" 라고 하거나, 현재 브랜치가
+  "게이트/테스트 돌려줘", "커밋해줘", "push 해줘", "마무리/QA 넘겨줘/완료 처리" 라고 하거나,
+  "배포해줘/QA·스테이징·운영에 올려줘/릴리즈"(배포 전에 전체 시험 통과를 확인한다) 라고 하거나, 현재 브랜치가
   이슈 브랜치(feat/KEY…)이면 반드시 이 스킬을 쓴다. 명시 호출이 없어도 이슈 키가 언급된 개발 요청이면
   이 스킬로 지금 어느 단계인지부터 정한다.
 ---
@@ -55,6 +56,7 @@ node "<P>/scripts/issue-start.mjs" --status --json
 | gate | 커밋 전 경량(컴파일·린트) / push 전 — `gate.push_level` 이 `dod` 면 **경량+DoD**(DoD 프로브 → 바뀐 스택의 컴파일·린트 → DoD tests · 테스트 선택 단계 없음 — Herdr 멀티 이슈 병렬에 권장), `related` 면 **관련 테스트**(DoD 프로브 → 바뀐 스택의 컴파일·린트·관련 테스트 → DoD tests), `full`(기본)이면 전량(빌드·전체 테스트·extra까지) | `gate.mjs --commit` / `gate.mjs --dod`·`--related`·`--full` | commit / push |
 | commit·push | 평소처럼 `git commit` / `git push` — 훅이 판정 | 훅 (`hooks/hooks.json`) · 무인은 `safe-commit.mjs` | 다음 구현 또는 complete |
 | complete | push 전 게이트·리뷰 신선 확인 → push → 상태 아카이브 → wiki closure → 트래커 전이·댓글 | `issue-complete.mjs` → `wiki-row.mjs` → `wiki-lint.mjs` → 트래커 op(출력 `tracker.ops` — direct 면 이미 실행됨, router 면 라우터가 MCP 로 수행) | 사람 머지 대기 (자동 머지 금지) |
+| 배포 전 확인 | 사용자가 **어느 환경이든 배포를 원하면** 배포 명령보다 먼저: 배포할 커밋이 전체 시험을 통과한 바로 그 커밋인가(마지막 실행이 PASS · 모든 스택 · 같은 커밋). 판정만 한다 | `gate.mjs --deploy-check [<커밋>]` (stages-back.md §배포 전 확인) | exit 0 일 때만 배포. 아니면 `code` 대로 전체 시험부터 |
 | main 배치 | (`push_level=dod`·`related` — **dod 면 테스트 검증은 여기뿐이라 필수**) 여러 이슈를 기본 브랜치에 머지한 **뒤 한 번**(dod 는 머지 ~5건마다 권장) — 전 스택 빌드·전체 테스트·extra. 이슈마다 돌리지 않는다 | `gate.mjs --main` (`--main --status` = 마지막 PASS 이후 커밋 수) | 배포·릴리즈 전 PASS 확인. FAIL 이면 용의 커밋부터 |
 
 ## 3. 훅이 막았을 때 — 사유 코드는 stderr 의 `[caseworker] git <op>: <CODE> — …` 한 줄
@@ -69,6 +71,8 @@ node "<P>/scripts/issue-start.mjs" --status --json
 | `GATE_LEVEL` | push 인데 그 단계 게이트 기록이 없다(경량뿐 · 또는 `push_level` 보다 약한 기록 — `full` 인데 관련 테스트 기록, `related` 인데 dod 기록. 더 강한 기록은 받는다) | 사유에 적힌 명령 — `push_level=dod` 면 `gate.mjs --dod`, `related` 면 `gate.mjs --related`, 아니면 `gate.mjs --full` |
 | `NO_REVIEW` `REVIEW_STALE` | 리뷰 없음 · 리뷰 이후 코드 변경 | verify — 이미 한 번 했으면 **델타 패스**만 |
 | `REVIEW_BLOCKERS` | 확정 blocker 미해결 | 수정 → 델타 패스 |
+| `REVIEW_CAP` (`issue-set.mjs --review` 의 거부) | 리뷰 상한 초과 - 라운드가 `review.rounds_max` 를, blocker 없는 델타가 `review.delta_max` 를 넘었다 | 남은 지적(blocker 아님)은 더 고치지 않고 후속으로 보고한다. 꼭 더 돌아야 하면 사람에게 묻고 `--over-cap "<까닭>"` |
+| `DEPLOY_*` (`[caseworker] deploy: …`) | 배포 명령(`deploy.commands`)인데 지금 커밋이 전체 시험을 통과한 기록이 없다 | stages-back.md §배포 전 확인의 표대로(대개 `gate.mjs --main` 또는 `--main --resume`) |
 | `BAD_STATE` | 상태 JSON 이 스키마에 안 맞는다(손으로 고친 흔적) | `issue-set.mjs` 로 값을 고치거나 `issue-start.mjs <KEY>` 로 다시 만든다 |
 | `BAD_CONFIG` `HOOK_ERROR` | harness.json 이 스키마에 안 맞거나 판정 중 예외(fail-closed). 명령의 `cd`/`-C` 가 없는 경로를 가리켜도 여기다 | 코드 문제가 아니다 — `/caseworker:setup` 으로 설정을 고친다(우회 금지). "판정할 디렉토리가 없다" 면 `cd` 를 변수·`~` 가 아닌 실제 경로로 |
 

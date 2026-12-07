@@ -48,7 +48,7 @@ test('github 어댑터: start/complete op 가 gh 라벨 편집·댓글로 실행
     const calls = readFileSync(log, 'utf8').trim().split('\n').map(l => JSON.parse(l));
     assert.deepEqual(calls[0], ['issue', 'edit', '12', '--add-label', 'wip', '--remove-label', 'needs-review', '-R', 'o/r']);
     assert.equal(calls[1][1], 'comment');
-    assert.ok(calls[1].includes('--body'));
+    assert.ok(calls[1].includes('--body-file') && !calls[1].includes('--body'), '본문은 인자가 아니라 파일로 넘긴다');
     const c = await runPhaseOps(tracker, 'complete', ['GH-12'], ctx, { comment: '끝' });
     const calls2 = readFileSync(log, 'utf8').trim().split('\n').map(l => JSON.parse(l));
     assert.deepEqual(calls2[2].slice(0, 5), ['issue', 'edit', '12', '--add-label', 'needs-review']);
@@ -60,6 +60,38 @@ test('github 어댑터: start/complete op 가 gh 라벨 편집·댓글로 실행
     assert.equal(tracker.create({ title: 't' }, ctx).key, 'GH-77');
     assert.deepEqual(tracker.search('x', ctx), ['GH-3', 'GH-9']);
   } finally { delete process.env.CASEWORKER_GH; delete process.env.FAKE_GH_LOG; delete process.env.FAKE_GH_LABEL; }
+});
+
+test('github 어댑터: 공백 · 줄바꿈 · 따옴표가 든 댓글 본문과 이슈 제목이 쪼개지지 않는다(실제 실행 경로 - 셸을 거치지 않는다)', async () => {
+  const dir = makeRepo({ version: 4, tracker: 'github', issue_prefix: 'GH', branch_pattern: '^(feat|fix)/(?<keys>GH-\\d+)$', trackers: { github: { repo: 'o/r' } }, jira: undefined });
+  // gh 자리에 node 실행 파일을 그대로 둔다(`node:` 대역 경로가 아니라 진짜 gh 를 띄우는 그 호출이다). 미리 읽히는 기록기가 받은 인자와 본문 파일을 적고 끝낸다
+  const rec = join(dir, 'rec.cjs').replace(/\\/g, '/');
+  const out = join(dir, 'argv.jsonl').replace(/\\/g, '/');
+  writeFileSync(rec, `const fs = require('fs'); const a = process.argv.slice(1); const i = a.indexOf('--body-file');
+fs.appendFileSync(${JSON.stringify(out)}, JSON.stringify({ args: a, body: i >= 0 ? fs.readFileSync(a[i + 1], 'utf8') : null }) + '\\n');
+if (a[1] === 'create') process.stdout.write('https://github.com/o/r/issues/77\\n');
+process.exit(0);\n`);
+  const saved = process.env.NODE_OPTIONS;
+  process.env.CASEWORKER_GH = NODE; process.env.NODE_OPTIONS = `--require "${rec}"`;
+  try {
+    const cfg = loadConfig(join(dir, '.claude/harness.json'));
+    const tracker = await loadTracker(cfg);
+    const ctx = { cfg, root: dir, now: new Date().toISOString() };
+    const body = '브랜치 feat/GH-12 에서 착수\n\n- 한 줄에 "따옴표" 와 & 기호, 100% 완료\n- 둘째 줄';
+    const c = tracker.comment('GH-12', body, ctx);
+    assert.equal(c.ok, true, JSON.stringify(c));
+    const n = tracker.create({ title: '제목에 공백이 여러 개 있는 이슈', body: '본문 첫 줄\n둘째 줄', labels: ['help wanted'] }, ctx);
+    assert.equal(n.key, 'GH-77', JSON.stringify(n));
+    assert.equal(tracker.transition('GH-12', 'abandoned', ctx).ok, true);
+    const calls = readFileSync(out, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    // args[0] 은 node 가 스크립트 이름으로 읽은 첫 인자(issue)의 경로다 - 그 뒤가 gh 가 받았을 인자다
+    assert.deepEqual(calls[0].args.slice(1, 3), ['comment', '12']); assert.equal(calls[0].args.length, 7, `인자 수가 그대로다: ${JSON.stringify(calls[0].args)}`);
+    assert.equal(calls[0].body, body, '본문이 한 글자도 바뀌지 않고 간다');
+    assert.deepEqual(calls[1].args.slice(1, 4), ['create', '--title', '제목에 공백이 여러 개 있는 이슈']);
+    assert.ok(calls[1].args.includes('help wanted'), '공백이 든 라벨도 한 인자다');
+    assert.equal(calls[1].body, '본문 첫 줄\n둘째 줄');
+    assert.deepEqual(calls[2].args.slice(1, 5), ['close', '12', '--reason', 'not planned']);
+  } finally { delete process.env.CASEWORKER_GH; if (saved === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = saved; }
 });
 
 test('github 어댑터: gh 실패는 throw 가 아니라 result.ok:false — runPhaseOps 가 계속 돈다', async () => {

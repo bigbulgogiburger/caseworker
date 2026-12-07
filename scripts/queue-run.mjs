@@ -4,21 +4,30 @@
 // gate.mjs --full·--related·--main 은 스스로 줄을 선다. 이 스크립트는 그 밖의 길 — 스택 전체 테스트를 직접 돌리는 프로젝트 스크립트·수동 실행 — 을 위한 것이다.
 // 줄을 서지 않은 무거운 명령은 대기열이 보지 못한다: 차례를 받은 게이트와 겹쳐 돌면 둘 다 느려지고 부하로 깨진다.
 // `--` 뒤는 한 줄로 이어 붙여 게이트와 같은 셸(harness.json.shell)로 돌린다. 종료 코드는 그 명령의 것, 기다리다 상한을 넘기면 75(명령은 돌지 않는다).
+//   node queue-run.mjs --status [--json]   지금 무거운 검사가 도는 중인가 - 한가하면 exit 0, 도는 중이면 exit 3(도는 것 · 기다리는 표 수를 찍는다). 아무것도 돌리지 않는다.
+//        줄 밖에서 도는 것(gate.mjs --try · 레인이 직접 돌리는 시험)이 큰 묶음을 돌리기 전에 본다.
 // --no-queue 는 이번 한 번 줄을 서지 않고 돌린다(기다리는 동안 나오는 안내와 같은 플래그 — gate.mjs 와 같다).
 // 안에서 도는 gate.mjs 는 다시 줄을 서지 않는다(GATE_QUEUE_HELD) — 자기 자신을 기다리지 않게. 여기서 기다린 시간은 그 게이트의 기록(queue_wait_s)에 실린다.
 import { spawn } from 'node:child_process';
 import { basename, resolve } from 'node:path';
 import { locateProject, loadConfig } from './lib/config.mjs';
 import { resolveShell } from './lib/shell.mjs';
-import { acquire, queueOff, queueHeld } from './lib/queue.mjs';
+import { acquire, queueOff, queueHeld, queueStatus } from './lib/queue.mjs';
 import { killTree } from './lib/proctree.mjs';
 
-const USAGE = '[queue-run] 사용법: queue-run.mjs [--what <라벨>] [--max-wait <초>] [--cwd <dir>] [--no-queue] -- <명령 한 줄>';
+const USAGE = '[queue-run] 사용법: queue-run.mjs [--what <라벨>] [--max-wait <초>] [--cwd <dir>] [--no-queue] -- <명령 한 줄>  |  queue-run.mjs --status [--json]';
 const argv = process.argv.slice(2);
 const sep = argv.indexOf('--');
 const own = sep < 0 ? argv : argv.slice(0, sep);
 const cmd = sep < 0 ? '' : argv.slice(sep + 1).join(' ');
 const opt = n => { const i = own.indexOf(n); return i >= 0 ? own[i + 1] : null; };
+if (own.includes('--status')) {
+  const st = queueStatus();
+  const h = st.holder;
+  if (own.includes('--json')) console.log(JSON.stringify(st, null, 2));
+  else console.log(h ? `[queue-run] 도는 중: ${h.project ?? '?'} 의 ${h.what ?? '?'} (pid ${h.pid} · ${h.since} 부터) · 기다리는 표 ${st.waiting}개` : `[queue-run] 한가하다 · 기다리는 표 ${st.waiting}개`);
+  process.exit(st.busy ? 3 : 0);
+}
 if (!cmd.trim()) { console.error(USAGE); process.exit(2); }
 // 모르는 옵션을 조용히 넘기지 않는다 — 오타 난 플래그가 「줄을 서지 않는다」로도 「선다」로도 읽히지 않게
 for (let i = 0; i < own.length; i++) {

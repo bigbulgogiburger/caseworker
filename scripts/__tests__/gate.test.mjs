@@ -867,7 +867,9 @@ test('기록: 긴 출력은 로그에 머리와 꼬리를 남긴다(끝의 실�
   assert.match(log, /가운데 \d+자 생략/, '잘랐다는 표식');
   assert.match(log, /SO_END_7/, 'stdout 의 끝은 긴 stderr 에 밀려 잘리지 않는다');
   assert.match(log, /SE_END_7/, 'stderr 의 끝도 남는다');
-  for (const sec of log.split(/\n(?=## \w+\.\w+ \$ )/)) assert.ok(sec.length < 205_000, `명령 하나의 로그 크기는 묶여 있다: ${sec.length} — ${sec.slice(0, 40)}`);
+  // 통과한 명령은 20만 자로 묶고, 실패한 명령은 실패 줄이 가운데에서 잘리지 않게 더 크게(500만 자) 남긴다
+  for (const sec of log.split(/\n(?=## \w+\.\w+ \$ )/)) assert.ok(sec.length < (/\n## exit=0 /.test(sec) ? 205_000 : 5_005_000), `명령 하나의 로그 크기는 묶여 있다: ${sec.length} - ${sec.slice(0, 40)}`);
+  assert.ok(log.split(/\n(?=## \w+\.\w+ \$ )/).find(sec => sec.includes('## be.test $'))?.length > 360_000, '실패한 명령의 출력은 자르지 않는다');
   assert.deepEqual(sum.timed_out, ['fe.test'], '시간 상한에 걸린 단계');
   assert.deepEqual(readState(stateFile(dir)).gate.timed_out, ['fe.test']);
   assert.equal('failed_tests' in sum, false, '어댑터가 없는 스택은 이름을 읽지 못한다 — 로그를 본다');

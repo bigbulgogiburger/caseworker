@@ -122,6 +122,17 @@ export function currentHolder(dir = queueDir(), cls = 'heavy') {
 }
 
 /**
+ * 지금 대기열의 모습 - 안내용(판정에 쓰지 않는다). 줄 밖에서 도는 것(구현 중 확인 · 레인이 직접 돌리는 시험)이 무거운 검사와 겹치는지 보려고 읽는다.
+ * @returns {{busy:boolean, holder:object|null, waiting:number}} holder = 지금 도는 것 · waiting = 차례를 기다리는 표 수
+ */
+export function queueStatus(dir = queueDir(), cls = 'heavy') {
+  const holder = currentHolder(dir, cls);
+  let waiting = 0;
+  try { waiting = liveTickets(join(dir, 'tickets'), cls).length; } catch { /* 대기열을 아직 쓴 적이 없다 */ }
+  return { busy: !!holder, holder, waiting };
+}
+
+/**
  * 자리가 날 때까지 기다렸다가 잡는다.
  * @param opts.cls 대기열 이름(같은 이름끼리만 서로 기다린다). 기본 'heavy'
  * @param opts.info 기다리는 쪽에 보여 줄 것 — {project, what, cwd}

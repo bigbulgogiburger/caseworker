@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { resolve as pathResolve } from 'node:path';
 import { locateProject, loadConfig, parseBranch, branchSlug, statePath, readState, latestArchivedState, allDocsOnly, matchesAny } from './config.mjs';
-import { currentBranch, stagedFiles, unstagedFiles, untrackedFiles, changedBetweenTrees, pushChangedFiles } from './git.mjs';
+import { git, currentBranch, stagedFiles, unstagedFiles, untrackedFiles, changedBetweenTrees, pushChangedFiles, changedVsHead } from './git.mjs';
 import { fingerprintTree } from './tree.mjs';
 
 const OK = new Set(['PASS', 'SKIPPED']);
@@ -168,6 +168,78 @@ function judgeRecords({ state, tree, cfg, configRoot, root, deny, pushLike }) {
   if (!rt.ok) return deny('REVIEW_STALE', `리뷰 이후 바뀐 파일이 있다(${rt.changed ? rt.changed.slice(0, 5).join(', ') : '트리 비교 불가'}) — 델타 리뷰(verify --delta) 필요`);
   if ((rv.blockers_open ?? 0) > 0) return deny('REVIEW_BLOCKERS', `리뷰 blocker ${rv.blockers_open}건 미해소`);
   return null;
+}
+
+/**
+ * 배포 전 확인 - 배포할 커밋이 **전체 시험(gate.mjs --main)을 통과한 바로 그 커밋**인가. `gate.mjs --deploy-check` 와 배포 명령 훅이 같이 쓴다.
+ * 통과 조건은 전부 「마지막 실행(last)」에 건다 - 마지막 PASS(last_pass)만 보면 그 뒤의 FAIL 을 놓친다:
+ *   ① 마지막 실행의 head 가 배포할 커밋과 같다 ② 그 실행이 PASS 다(필수 단계가 모두 PASS·SKIPPED)
+ *   ③ 모든 스택을 돈 기록이다(--stacks 로 일부만 돈 PASS 는 전체 통과가 아니다) ④ 그 로그가 기록과 같은 채로 남아 있다
+ *   ⑤ 지금 체크아웃한 커밋을 배포하는 것이면 커밋 안 된 변경이 없다(잰 것과 나가는 것이 같아야 한다)
+ * 모르면 통과가 아니다 - 기록을 못 읽거나 커밋을 못 풀면 막는다.
+ * @returns {{ok:boolean, code:string, reason:string, commit:string|null, last:{head:string, overall:string, at:string}|null}}
+ */
+export function deployVerdict({ cfg, configRoot, root, commit = 'HEAD' }) {
+  const run = `${cfg.default_branch} 에서 gate.mjs --main`;
+  const out = (ok, code, reason, sha = null, last = null) => ({ ok, code, reason, commit: sha, last: last ? { head: last.head ?? null, overall: last.overall ?? null, at: last.at ?? null } : null });
+  const rp = git(['rev-parse', '--verify', '--quiet', `${commit}^{commit}`], { cwd: root, allowFail: true });
+  if (rp.status !== 0 || !/^[0-9a-f]{40}$/.test(rp.out)) return out(false, 'DEPLOY_BAD_COMMIT', `배포할 커밋 "${commit}" 을 찾지 못했다`);
+  const sha = rp.out;
+  const recPath = join(configRoot, cfg.runtime_dir, 'main-gate.json');
+  if (!existsSync(recPath)) return out(false, 'DEPLOY_NO_RECORD', `전체 시험 기록이 없다 - 배포 전에 ${run} 을 먼저 돌릴 것`, sha);
+  let last;
+  try { last = JSON.parse(readFileSync(recPath, 'utf8'))?.last; } catch (e) { return out(false, 'DEPLOY_BAD_RECORD', `전체 시험 기록을 읽지 못했다(${e.message}) - ${run} 을 다시 돌릴 것`, sha); }
+  if (!last || typeof last !== 'object' || typeof last.head !== 'string') return out(false, 'DEPLOY_NO_RECORD', `전체 시험 기록이 없다 - 배포 전에 ${run} 을 먼저 돌릴 것`, sha);
+  if (last.head !== sha) return out(false, 'DEPLOY_OTHER_COMMIT', `마지막 전체 시험은 다른 커밋(${last.head.slice(0, 8)} · ${last.overall})을 쟀다 - 배포할 커밋 ${sha.slice(0, 8)} 에서 ${run} 을 돌릴 것`, sha, last);
+  const r = last.results ?? {};
+  const bad = REQUIRED_KEYS.main.filter(k => !OK.has(r[k] ?? 'NOT_RUN'));
+  if (last.overall !== 'PASS' || bad.length) return out(false, 'DEPLOY_LAST_FAIL', `이 커밋의 마지막 전체 시험이 FAIL 이다(${bad.map(k => `${k}=${r[k] ?? 'NOT_RUN'}`).join(' · ') || last.overall} · ${last.at}) - 앞선 PASS 가 있어도 마지막 실행이 판정이다. 고치거나, 환경 요인이면 gate.mjs --main --resume 으로 실패한 것만 다시 돌릴 것`, sha, last);
+  const missing = Object.keys(cfg.stacks).filter(n => !last.stacks || !last.stacks[n]);
+  if (last.partial || missing.length) return out(false, 'DEPLOY_PARTIAL', `마지막 전체 시험이 일부 스택만 돌았다(돌지 않은 스택: ${(missing.length ? missing : last.skipped_stacks ?? []).join(', ') || '?'}) - 전체 통과가 아니다. gate.mjs --main(또는 --main --resume)으로 모든 스택의 기록을 채울 것`, sha, last);
+  const logFile = last.log ? join(configRoot, last.log) : null;
+  if (!logFile || !existsSync(logFile)) return out(false, 'DEPLOY_LOG_MISSING', `전체 시험 기록의 로그가 없다(${last.log ?? '경로 없음'}) - ${run} 을 다시 돌릴 것`, sha, last);
+  if (last.log_sha256 && sha256File(logFile) !== last.log_sha256) return out(false, 'DEPLOY_LOG_MISMATCH', `전체 시험 로그가 기록과 다르다(${last.log}) - ${run} 을 다시 돌릴 것`, sha, last);
+  const headNow = git(['rev-parse', 'HEAD'], { cwd: root, allowFail: true }).out;
+  if (headNow === sha) {
+    let dirty;
+    try { dirty = [...new Set([...stagedFiles(root), ...changedVsHead(root), ...untrackedFiles(root)])].filter(p => !matchesAny(p, cfg.fingerprint_exclude)); }
+    catch (e) { return out(false, 'DEPLOY_DIRTY', `작업트리 상태를 읽지 못했다(${e.message})`, sha, last); }
+    if (dirty.length) return out(false, 'DEPLOY_DIRTY', `커밋 안 된 변경이 있다(${dirty.slice(0, 5).join(', ')}${dirty.length > 5 ? ` 외 ${dirty.length - 5}개` : ''}) - 전체 시험이 잰 것은 커밋 ${sha.slice(0, 8)} 이고, 지금 작업트리는 그것과 다르다`, sha, last);
+  }
+  return out(true, 'DEPLOY_OK', `커밋 ${sha.slice(0, 8)} 은 마지막 전체 시험(${last.at} · 모든 스택 PASS${last.resumed ? ` · 이어 돌린 명령 ${last.resumed.carried}개` : ''})이 잰 바로 그 커밋이다`, sha, last);
+}
+
+/** 셸 명령이 harness.json 의 deploy.commands(정규식 목록) 중 하나에 걸리는가 - 걸린 패턴을 돌려준다. 잘못된 정규식은 던진다(훅이 fail-closed 로 막는다) */
+export function matchDeployCommand(command, patterns) {
+  if (!command || !Array.isArray(patterns)) return null;
+  for (const p of patterns) if (new RegExp(p).test(command)) return p;
+  return null;
+}
+
+/**
+ * 배포 명령 판정(훅) - 설정에 deploy.commands 가 있고 명령이 그중 하나에 걸리면, 그 자리에 체크아웃한 커밋(HEAD)으로 배포 전 확인을 한다.
+ * 명령이 어느 커밋을 배포하는지는 훅이 알 수 없다 - 그래서 「지금 체크아웃한 것을 배포한다」로 본다. 다른 커밋을 배포하는 명령이면 그 커밋을
+ * 체크아웃한 자리에서 실행하거나, 실행 전에 gate.mjs --deploy-check <커밋> 을 직접 돌린다.
+ * @returns {{decision:'pass'|'deny'|'warn', code:string, reason:string}|null} 배포 명령이 아니면 null
+ */
+/** 커밋(HEAD)이나 작업트리를 바꾸는 git 명령 - 배포 명령과 한 줄에 있으면 훅이 본 커밋과 배포되는 커밋이 달라질 수 있다 */
+const HEAD_MOVE_RE = /\bgit(?:\.exe)?\s+(?:(?:-C\s+\S+|-c\s+\S+|--git-dir=\S+|--work-tree=\S+|--no-pager)\s+)*(checkout|switch|reset|pull|merge|rebase|stash|am|cherry-pick|revert|commit|restore|apply)\b/;
+
+export function decideDeploy(cwd, command) {
+  const proj = locateProject(cwd);
+  if (!proj || !proj.configPath) return null;
+  let cfg;
+  try { cfg = loadConfig(proj.configPath); } catch (e) { return { decision: 'deny', code: 'BAD_CONFIG', reason: `harness.json 이 유효하지 않다: ${e.message}` }; }
+  if (cfg.mode === 'off' || !cfg.deploy?.commands?.length) return null;
+  let hit;
+  try { hit = matchDeployCommand(command, cfg.deploy.commands); } catch (e) { return { decision: 'deny', code: 'BAD_CONFIG', reason: `deploy.commands 의 정규식이 잘못됐다: ${e.message}` }; }
+  if (!hit) return null;
+  // 훅은 명령이 돌기 **전**의 커밋으로 판정한다. 같은 줄에 커밋 · 작업트리를 바꾸는 git 명령이 있으면(git pull && 배포) 판정한 것과 나가는 것이 달라진다 - 모르면 통과가 아니다
+  const moves = HEAD_MOVE_RE.exec(command);
+  if (moves) return { decision: cfg.mode === 'suggest' ? 'warn' : 'deny', code: 'DEPLOY_COMPOUND', reason: `배포 명령과 커밋 · 작업트리를 바꾸는 명령(git ${moves[1]})이 한 줄에 있다. 훅은 실행 전의 커밋으로 판정하므로 무엇이 배포될지 알 수 없다 - 둘을 따로 실행할 것 (배포 명령 /${hit}/)` };
+  const v = deployVerdict({ cfg, configRoot: proj.configRoot, root: proj.toplevel, commit: 'HEAD' });
+  if (v.ok) return { decision: 'pass', code: v.code, reason: v.reason };
+  return { decision: cfg.mode === 'suggest' ? 'warn' : 'deny', code: v.code, reason: `${v.reason} (배포 명령 /${hit}/ · 확인: gate.mjs --deploy-check)` };
 }
 
 // Bash 와 PowerShell 둘 다 본다 — PowerShell 의 `& git …`(호출 연산자)·`git.exe`·`if ($?) { git push }` 스크립트블록도 같은 op 다.

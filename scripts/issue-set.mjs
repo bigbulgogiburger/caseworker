@@ -14,7 +14,8 @@
 //        [--dod '<json>']...
 //        [--dod-result <id> <PASS|FAIL|SKIPPED> [--evidence "<어디서 무엇을 봤나>"]]...   ← human 항목의 PASS 는 --evidence 필수
 //        [--merge <file.json> [--from plan [--no-check "<사유>"]]]   ← --from plan 은 반영 전에 lib/plan-check 를 돌려 오류가 있으면 쓰지 않는다
-//        [--review <file.json> [--delta]]   ← 파일 키: round? · codex(string) · lanes(integer) · lanes_reason? · findings(array|integer) · blockers_open?
+//        [--review <file.json> [--delta] [--over-cap "<까닭>"]]   ← 파일 키: round? · codex(string) · lanes(integer) · lanes_reason? · findings(array|integer) · blockers_open?
+//             리뷰 상한(review.rounds_max · review.delta_max)을 넘는 기록은 거부한다 - --over-cap 은 사람이 정한 까닭과 함께 넘겨 기록한다(가정으로 남는다)
 //        [--print]
 //
 // 종료 코드: 0 정상 · 1 도메인 위반(잘못된 stage·JSON 파싱 실패·금지 키·알 수 없는 dod id·계획 점검 오류·근거 없는 사람 확인 PASS 등) · 2 사용법/설정/상태 없음.
@@ -34,7 +35,7 @@ function fail(code, msg) { console.error(`[issue-set] ${msg}`); process.exit(cod
 function parseArgs(argvList) {
   const out = {
     cwd: process.cwd(), json: false, branch: null, print: false,
-    merge: null, mergeFrom: null, noCheck: null, review: null, reviewDelta: false,
+    merge: null, mergeFrom: null, noCheck: null, review: null, reviewDelta: false, overCap: null,
     stage: null, note: null, decisions: [], guides: {}, touched: [], lanes: [], dod: [], dodResults: [],
   };
   let prev = null; // --evidence 는 바로 앞 옵션이 --dod-result 일 때만 붙는다
@@ -51,6 +52,12 @@ function parseArgs(argvList) {
       case '--from': out.mergeFrom = argvList[++i]; break;
       case '--review': out.review = argvList[++i]; break;
       case '--delta': out.reviewDelta = true; break;
+      case '--over-cap': {
+        const why = argvList[++i];
+        if (!why || why.startsWith('--')) fail(2, '--over-cap 에 까닭이 없다 - --over-cap "<상한을 넘겨 리뷰를 더 도는 까닭 · 누가 정했나>"');
+        out.overCap = why;
+        break;
+      }
       case '--stage': out.stage = argvList[++i]; break;
       case '--note': out.note = argvList[++i]; break;
       case '--no-check': {
@@ -257,6 +264,19 @@ if (args.review) {
   const prevRound = state.review?.round ?? 0;
   const round = patch.round != null ? patch.round : (args.reviewDelta ? prevRound : prevRound + 1);
   const deltaPasses = args.reviewDelta ? (state.review?.delta_passes ?? 0) + 1 : 0;
+  // 리뷰 상한 - 수렴할 때까지 도는 리뷰가 이슈 시간을 먹는다(2026-12 실측: 한 프로젝트의 이슈 29% 가 3라운드 이상 · 최대 14라운드, 델타는 11회까지).
+  // 라운드는 rounds_max 까지. 델타는 blocker 를 고치는 것이면 세지 않고(blocker 는 0 이 될 때까지 돈다), blocker 가 없는데 다시 도는 것(다듬기)만 delta_max 까지.
+  // 넘으면 기록을 거부한다 - 코드를 더 고치지 말고 남은 지적을 후속으로 보고하는 것이 기본이고, 사람이 더 돌기로 정했으면 --over-cap 으로 까닭을 남긴다.
+  const polishPasses = args.reviewDelta ? (state.review?.polish_passes ?? 0) + ((state.review?.blockers_open ?? 0) === 0 ? 1 : 0) : 0;
+  const roundsMax = cfg.review.rounds_max ?? 2, deltaMax = cfg.review.delta_max ?? 5;
+  const over = !args.reviewDelta && round > roundsMax ? `리뷰 라운드 ${round}회 - 상한 ${roundsMax}(review.rounds_max)`
+    : args.reviewDelta && deltaMax > 0 && polishPasses > deltaMax ? `blocker 없는 델타 리뷰 ${polishPasses}회 - 상한 ${deltaMax}(review.delta_max)` : null;
+  if (over && args.overCap == null) {
+    fail(1, `REVIEW_CAP - ${over}. 기록하지 않았다. ${args.reviewDelta
+      ? '남은 지적(blocker 아님)은 더 고치지 말고 후속 작업으로 보고한다 - 이미 고친 것이 있어 이 델타를 꼭 남겨야 하면'
+      : '수정으로 바뀐 파일만 보는 델타로 기록한다(--delta) - 전체 재심이 꼭 필요하면'} 사람에게 묻고 --over-cap "<까닭>" 을 붙일 것(마감 댓글의 「확인이 필요한 가정」에 실린다)`);
+  }
+  if (over) state.decisions = [...(state.decisions ?? []), { q: '리뷰 상한을 넘겨 더 돌았다', a: `${over} - ${args.overCap}`, at: now(), assumed: true }];
 
   state.review = {
     tree, files, at: now(),
@@ -267,6 +287,7 @@ if (args.review) {
     blockers_open: blockersOpen,
     round,
     delta_passes: deltaPasses,
+    polish_passes: polishPasses,
   };
   try { pinRef(`refs/harness/${slug}/review`, tree, root); } catch (e) { console.error(`[issue-set] ref 고정 실패(무시): ${e.message}`); }
   mutated = true;

@@ -8,7 +8,7 @@
 //   setup inject 의 powershell 케이스가 이 스크립트가 PowerShell 이벤트도 판정하는지 실측한다.
 import { existsSync, readFileSync, appendFileSync, mkdirSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
-import { decide, detectGitOps, effectiveCwd, SHELL_TOOLS } from './lib/gate-core.mjs';
+import { decide, decideDeploy, detectGitOps, effectiveCwd, SHELL_TOOLS } from './lib/gate-core.mjs';
 import { locateProject, locateProjectQuick, loadConfig } from './lib/config.mjs';
 import { currentBranch, quickBranch } from './lib/git.mjs';
 import { herdrPing } from './lib/herdr.mjs';
@@ -22,14 +22,20 @@ if (event.tool_name && !SHELL_TOOLS.has(event.tool_name)) process.exit(0);
 const command = event.tool_input?.command ?? '';
 // `git commit … && git push` 처럼 한 명령에 op 가 둘이면 둘 다 판정한다 — 첫 op 만 보면 push 의 전량 게이트가 통째로 빠진다
 const jobs = detectGitOps(command);
-if (!jobs.length) process.exit(0);
-
 const baseCwd = event.cwd && isAbsolute(event.cwd) ? event.cwd : process.cwd();
 const cwd = effectiveCwd(command, baseCwd);
+// 배포 명령(harness.json deploy.commands) - 걸리면 그 판정을 맨 앞 일로 넣는다. 설정에 없으면 git 을 띄우지 않고 지나간다(명령마다 도는 훅이다)
+let deployVerdictJob = null;
+if (command && deployConfigured()) {
+  try { deployVerdictJob = existsSync(cwd) ? decideDeploy(cwd, command) : { decision: 'deny', code: 'HOOK_ERROR', reason: `판정할 디렉토리가 없다(${cwd}) - cd/-C 경로를 확인할 것` }; }
+  catch (e) { deployVerdictJob = { decision: 'deny', code: 'HOOK_ERROR', reason: `배포 판정 중 오류(fail-closed): ${e.message}` }; }
+}
+if (!jobs.length && !deployVerdictJob) process.exit(0);
 
 const RANK = { deny: 0, warn: 1, pass: 2 };
 let op, verdict;
 const verdicts = [];
+if (deployVerdictJob) { op = 'deploy'; verdict = deployVerdictJob; verdicts.push({ op, code: verdict.code, decision: verdict.decision }); }
 for (const job of jobs) {
   let v;
   // 판정할 디렉토리가 없으면(cd 경로 오타·MSYS 경로 오인) fail-open 이 아니라 fail-closed — 없는 경로는 NO_HARNESS 로 통과해 버린다
@@ -44,18 +50,31 @@ for (const job of jobs) {
   if (!verdict || RANK[v.decision] < RANK[verdict.decision]) { op = job.op; verdict = v; }
 }
 
-const tag = `[caseworker] git ${op}: ${verdict.code} — ${verdict.reason}`;
+const what = op === 'deploy' ? 'deploy' : `git ${op}`;
+const tag = `[caseworker] ${what}: ${verdict.code} — ${verdict.reason}`;
 logVerdict();
 if (verdict.decision === 'deny') {
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: tag } }));
   // Herdr 토스트(Herdr 밖이면 무동작) — 무인 pane 에서 훅이 막았을 때 사람이 사이드바에서 알아채게. 판정은 이미 끝났으니 실패해도 무관.
-  herdrPing(existsSync(cwd) ? cwd : baseCwd, `git ${op} 거부 ${verdict.code}`, { title: `git ${op} 거부 — ${verdict.code}`, body: verdict.reason, sound: 'request' });
+  herdrPing(existsSync(cwd) ? cwd : baseCwd, `${what} 거부 ${verdict.code}`, { title: `${what} 거부 — ${verdict.code}`, body: verdict.reason, sound: 'request' });
 } else if (verdict.decision === 'warn') {
   process.stdout.write(JSON.stringify({ systemMessage: `⚠ ${tag} (mode=suggest 라 차단하지 않음)` }));
 } else {
   process.stderr.write(tag + '\n');
 }
 process.exit(0);
+
+/** 이 자리의 프로젝트 설정에 deploy.commands 가 있는가 - 파일만 읽는다(git 을 띄우지 않는다). 못 읽으면 「없다」: 깨진 설정은 commit·push 판정이 BAD_CONFIG 로 드러낸다 */
+function deployConfigured() {
+  try {
+    const dir = existsSync(cwd) ? cwd : baseCwd;
+    const quick = locateProjectQuick(dir); // null = 저장소 밖 · undefined = 파일만으로는 모른다(그때만 git 에게 묻는다)
+    const proj = quick !== undefined ? quick : locateProject(dir);
+    if (!proj?.configPath) return false;
+    const raw = JSON.parse(readFileSync(proj.configPath, 'utf8'));
+    return Array.isArray(raw?.deploy?.commands) && raw.deploy.commands.length > 0;
+  } catch { return false; }
+}
 
 // 판정 기록 — <runtime>/hook-log.jsonl 에 한 줄. 「훅이 무엇을 몇 번 막았나」를 세션 기록을 긁지 않고 세기 위한 것이다.
 // 판정이 끝난 뒤에 쓰고 어떤 오류도 삼킨다 — 기록 실패가 판정을 바꾸면 안 된다. 명령 전문은 남기지 않는다(메시지·경로가 섞인다).

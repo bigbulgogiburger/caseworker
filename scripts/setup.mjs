@@ -480,8 +480,42 @@ function cmdCheck() {
   }
 
   const failed = items.filter(i => !i.ok);
-  emit({ root: cwd, items, ok: failed.length === 0, failed: failed.map(i => i.id) }, failed.length ? 1 : 0,
-    items.map(i => `${i.ok ? 'OK  ' : 'FAIL'} ${i.id.padEnd(16)} ${i.detail}${i.ok ? '' : `  [미충족 시 fail-closed: ${i.failClosedStage}]`}`));
+  const advice = cfg ? gateAdvice(cwd, cfg) : [];
+  emit({ root: cwd, items, ok: failed.length === 0, failed: failed.map(i => i.id), advice }, failed.length ? 1 : 0,
+    [...items.map(i => `${i.ok ? 'OK  ' : 'FAIL'} ${i.id.padEnd(16)} ${i.detail}${i.ok ? '' : `  [미충족 시 fail-closed: ${i.failClosedStage}]`}`), ...advice.map(a => `권고 ${a.id.padEnd(16)} ${a.detail}`)]);
+}
+
+/**
+ * 게이트 운영 권고 - 지난 기록의 숫자를 보고 권한다. 점검 항목이 아니다(ok 에 들지 않는다): 설정을 고칠지는 사람이 정한다.
+ *   push-level  push 전 게이트 한 번이 15분을 넘기는 프로젝트(전량 게이트)에 「이슈마다는 빠르게, 전체는 머지 뒤 한 번」을 권한다.
+ *               코드 기본값(full)은 바꾸지 않는다 - 값을 적지 않은 프로젝트가 업데이트만으로 약해지면 안 된다.
+ *   deploy      이슈 게이트가 시험을 뒤로 미룬 프로젝트(dod · related)에 배포 전 확인을 권한다.
+ */
+function gateAdvice(root, cfg) {
+  const advice = [];
+  const level = cfg.gate?.push_level ?? 'full';
+  const runs = []; // push 전 게이트 한 번 - {at, level, s}
+  for (const d of [join(root, cfg.runtime_dir, 'issues'), join(root, cfg.runtime_dir, 'issues', 'archive')]) {
+    if (!existsSync(d)) continue;
+    for (const f of readdirSync(d)) {
+      if (!f.endsWith('.json')) continue;
+      const st = readJson(join(d, f));
+      for (const h of Array.isArray(st?.history) ? st.history : []) {
+        const m = h?.stage === 'gate' && /^(full|related|dod) (?:PASS|FAIL) ([\d.]+)s/.exec(h.note ?? '');
+        if (m) runs.push({ at: String(h.at ?? ''), level: m[1], s: Number(m[2]) });
+      }
+    }
+  }
+  const recent = runs.filter(r => r.level === level).sort((a, b) => (a.at < b.at ? 1 : -1)).slice(0, 30).map(r => r.s).sort((a, b) => a - b);
+  const median = recent.length ? recent[Math.floor(recent.length / 2)] : null;
+  const mins = s => `${Math.round(s / 60)}분`;
+  if (level === 'full' && recent.length >= 5 && median > 900) {
+    advice.push({ id: 'push-level', detail: `최근 전량 게이트 ${recent.length}회의 한 번 시간이 중앙값 ${mins(median)}(가장 긴 것 ${mins(recent[recent.length - 1])})이다 - 이슈마다 15분을 넘긴다. gate.push_level 을 "dod"(이슈에서는 컴파일·린트·DoD 만) 또는 "related"(고를 수 있는 스택)로 내리고, 전체 시험은 여러 이슈를 머지한 뒤 gate.mjs --main 한 번 + 배포 전 gate.mjs --deploy-check 로 확인하는 운영을 권한다` });
+  }
+  if (level !== 'full' && !cfg.deploy?.commands?.length) {
+    advice.push({ id: 'deploy', detail: `push_level=${level} 는 이슈 게이트에서 전체 시험을 돌지 않는다 - 배포 전에 gate.mjs --deploy-check 로 「배포할 커밋이 전체 시험을 통과한 바로 그 커밋인가」를 확인한다. 배포를 이 저장소에서 명령으로 하면 그 명령의 정규식을 harness.json 의 deploy.commands 에 적어 훅이 막게 한다` });
+  }
+  return advice;
 }
 
 // ================================================================= upgrade

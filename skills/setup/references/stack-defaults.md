@@ -50,6 +50,27 @@
 - 린터가 무시하는 파일(ignore 패턴·점으로 시작하는 설정 파일)을 직접 넘기면 경고가 난다 — 경고를 실패로 세는 설정(`--max-warnings 0`)이면 `match` 를 좁히거나 린터의 「무시된 파일 경고 끄기」 옵션을 `run` 에 넣는다.
 - 켠 뒤에는 한 번 확인한다: 일부러 lint 위반을 넣은 파일로 `gate.mjs --commit --dry-run` 이 그 파일을 넘기는지 보고, 실제 실행이 FAIL 하는지 본다.
 
+## 어댑터가 없는 러너 · 여러 명령으로 나눈 스위트 - `related.map`
+
+러너 어댑터(`related.adapter`)는 gradle-junit · vitest 뿐이다. 그 밖의 러너(node:test · pytest · go test 등)나 스위트를 `test` + `extra` 여러 명령으로 나눠 둔 스택은, 관련 테스트 게이트(`gate.push_level=related`)가 고를 수단이 없어 `test` 명령만 돈다. 이런 스택은 **경로 → 명령 대응표**를 적는다:
+
+```json
+"related": {
+  "fallback_full": ["package.json", "package-lock.json", "tsconfig*.json"],
+  "map": [
+    { "paths": ["src/server/**", "test/server/**"], "run": "npm run test:s1" },
+    { "paths": ["src/deploy/**", "test/deploy/**"], "run": "npm run test:s2" },
+    { "paths": ["ui/**", "test/web/**"], "run": ["npm run test:s4", "npm run test:s5"] },
+    { "paths": ["scripts/**"], "run": [] }
+  ]
+}
+```
+
+- 바뀐 파일마다 걸리는 줄의 `run` 을 모아 표에 적힌 순서로 돈다. `run` 이 빈 배열이면 "이 경로는 돌 시험이 없다" 는 뜻이다.
+- **모르면 좁히지 않는다**: 표의 어느 줄에도 안 걸리는 변경 파일이 하나라도 있거나 `fallback_full` 에 걸리면 표의 명령을 **전부** 돈다. 그래서 표는 이 스택의 시험 명령을 빠짐없이 담아야 한다(빠진 명령은 이슈 게이트에서 영영 돌지 않고 `--main` 에서만 돈다).
+- 넓은 경로(`src/**`)를 한 줄에 몰면 고르는 효과가 없다. 시험 묶음을 나눈 기준(폴더)과 같은 기준으로 적는다.
+- 표를 쓰는 스택은 러너 리포트를 읽지 못하므로 요약에 시험 건수 대신 `대응표 명령 N개` 가 나온다. 실패 이름은 출력에서 뽑은 `failed_output` 으로 본다.
+
 ## Python (pytest 계열)
 
 | 단계 | 기본 명령 | 보정 |

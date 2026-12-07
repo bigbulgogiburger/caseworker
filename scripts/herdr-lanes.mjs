@@ -800,7 +800,7 @@ async function main() {
     const level = flag('--main') ? '--main' : flag('--full') ? '--full' : flag('--related') ? '--related' : flag('--dod') ? '--dod' : '--commit';
     const out = opt('--out'); const nonce = opt('--nonce') ?? 'x';
     if (!out) fail(2, '--out 이 필요하다');
-    const args = [join(PLUGIN_ROOT, 'scripts', 'gate.mjs'), level, '--cwd', root, '--json', ...(flag('--stage-all') ? ['--stage-all'] : []), ...(opt('--stacks') ? ['--stacks', opt('--stacks')] : [])];
+    const args = [join(PLUGIN_ROOT, 'scripts', 'gate.mjs'), level, '--cwd', root, '--json', ...(flag('--stage-all') ? ['--stage-all'] : []), ...(flag('--resume') ? ['--resume'] : []), ...(opt('--stacks') ? ['--stacks', opt('--stacks')] : [])];
     const r = spawnSync(process.execPath, args, { cwd: root, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] });
     let summary = null; try { summary = JSON.parse(r.stdout.slice(r.stdout.indexOf('{'))); } catch { summary = null; }
     writeJson(resolve(out), { exit: r.status ?? 1, level: level.slice(2), at: new Date().toISOString(), summary, stdout_tail: (r.stdout ?? '').slice(-2000) });
@@ -817,7 +817,7 @@ async function main() {
     if (rp.error) { const o = { ok: false, reason: rp.error }; if (asJson) console.log(JSON.stringify(o)); else console.log(`[herdr-lanes] gate: ${rp.error}`); return; }
     const nonce = `${Date.now().toString(36)}`;
     const out = join(rt, 'herdr', `gate-${level}-${nonce}.json`);
-    const cmdLine = `node "${fwd(join(PLUGIN_ROOT, 'scripts', 'herdr-lanes.mjs'))}" gate-run --${level}${flag('--stage-all') ? ' --stage-all' : ''}${opt('--stacks') ? ` --stacks ${opt('--stacks')}` : ''} --cwd "${fwd(root)}" --out "${fwd(out)}" --nonce ${nonce}`;
+    const cmdLine = `node "${fwd(join(PLUGIN_ROOT, 'scripts', 'herdr-lanes.mjs'))}" gate-run --${level}${flag('--stage-all') ? ' --stage-all' : ''}${flag('--resume') ? ' --resume' : ''}${opt('--stacks') ? ` --stacks ${opt('--stacks')}` : ''} --cwd "${fwd(root)}" --out "${fwd(out)}" --nonce ${nonce}`;
     const run = herdr(['pane', 'run', rp.pane, cmdLine], { cwd, env, timeout: 10000 });
     if (!run.ok) { const o = { ok: false, reason: `pane run 실패: ${run.reason}` }; if (asJson) console.log(JSON.stringify(o)); else console.log(`[herdr-lanes] ${o.reason}`); return; }
     herdrPing(cwd, `gate ${level} → runner ${rp.pane}`);

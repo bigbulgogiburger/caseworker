@@ -18,7 +18,7 @@ export const DEFAULTS = Object.freeze({
   protected: [],
   herdr: { enabled: true, notify: true, lanes: 'off', kinds: { verify: ['codex'], implement: ['claude'], maker: ['claude'], verifier: ['codex'] }, kind_args: {}, lane_timeout_s: 900, reviewer_context: 'issue', close_panes: false },
   fingerprint_exclude: ['.claude/runtime/**', '**/*.draft'],
-  review: { codex: true, codex_via: 'exec', codex_timeout: 2400, lanes_max: 4, lanes_when: 'codex_gap', lane_model: 'sonnet', rounds_max: 2, code_review: false },
+  review: { codex: true, codex_via: 'exec', codex_timeout: 2400, lanes_max: 4, lanes_when: 'codex_gap', lane_model: 'sonnet', rounds_max: 2, delta_max: 5, code_review: false },
   models: { orchestrate: 'inherit', design: 'opus', recon: 'sonnet', implement: 'opus', verify: 'sonnet' },
   wiki: { index: 'docs/INDEX.md', log: 'docs/LOG.md', schema: 'docs/INDEX-SCHEMA.md', dev_guide: 'docs/{KEY}-dev-guide.md', synthesis_dir: null, max_pages_per_closure: 3, claude_md_max_lines: 150 },
   tracker: 'local',
@@ -28,7 +28,7 @@ export const DEFAULTS = Object.freeze({
     jira: { start_transition: 'In Progress', done_transition: 'QA', comment_lang: 'ko', key_body: '\\d+' },
     github: { start_label: 'in-progress', done_label: 'review', key_body: '\\d+' },
   },
-  gate: { timeout_s: 1800, commit_budget_s: 180, push_level: 'full', queue: true, queue_max_wait_s: 0 },
+  gate: { timeout_s: 1800, commit_budget_s: 180, push_level: 'full', queue: true, queue_max_wait_s: 0, flaky_rerun_max: 10 },
 });
 
 /**

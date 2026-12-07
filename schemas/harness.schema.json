@@ -130,7 +130,13 @@
         },
         "rounds_max": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "description": "전체 리뷰 라운드 상한(기본 2). issue-set.mjs --review 가 이보다 큰 라운드를 기록하려 하면 거부한다 - 바뀐 파일만 보는 델타(--delta)로 기록하거나, 사람이 정했으면 --over-cap \"<까닭>\""
+        },
+        "delta_max": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "blocker 가 없는 상태에서 다시 도는 델타 리뷰(다듬기)의 상한(기본 5 · 0 = 상한 없음). blocker 를 고치는 델타는 세지 않는다 - blocker 는 0 이 될 때까지 돈다. 상한을 넘겨 기록하려 하면 issue-set.mjs --review --delta 가 거부한다: 남은 지적은 더 고치지 말고 후속으로 보고하거나, 사람이 정했으면 --over-cap \"<까닭>\"(마감 댓글의 「확인이 필요한 가정」에 실린다)"
         },
         "code_review": {
           "type": "boolean"
@@ -293,6 +299,22 @@
           "type": "integer",
           "minimum": 0,
           "description": "대기열에서 기다리는 상한(초) — 이 시간을 넘기면 더 기다리지 않는다. 넘긴 뒤에도 자리를 못 잡았으면 게이트를 돌리지 않고 종료 코드 75 로 끝낸다(기록도 남지 않는다 — 다시 실행할 것). 그 순간 자리가 나 있으면 그대로 돈다. 기본 0(상한 없음)"
+        },
+        "flaky_rerun_max": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "흔들림 가르기 - 스택 test 단계가 실패했을 때, 실패한 스위트·파일이 이 개수 이하면 그것만 같은 트리에서 한 번 따로 다시 돌린다(기본 10 · 0 = 하지 않는다). 게이트 판정은 바꾸지 않는다(FAIL 그대로). 다시 돌려 통과하면 기록의 flaky 와 <runtime>/flaky.jsonl 에 「흔들림 의심」으로 남는다. 골라 돌릴 수 있는 스택(dod_tests 어댑터)에서만 한다"
+        }
+      }
+    },
+    "deploy": {
+      "type": "object",
+      "description": "배포 전 확인 - 배포할 커밋이 전체 시험(gate.mjs --main)을 통과한 바로 그 커밋인지 본다(gate.mjs --deploy-check)",
+      "properties": {
+        "commands": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "배포 명령의 정규식 목록(예: \"\\\\bnpm run deploy\\\\b\" · \"\\\\bkubectl (apply|rollout)\\\\b\"). 셸 명령이 이 중 하나에 걸리면 훅이 그 자리에 체크아웃한 커밋으로 배포 전 확인을 하고, 통과하지 못하면 명령을 막는다(mode=suggest 면 경고). 없으면 훅은 배포 명령을 보지 않는다 - 그때는 배포 전에 gate.mjs --deploy-check 를 직접 돌린다"
         }
       }
     },
@@ -384,7 +406,19 @@
             "fallback_full": { "type": "array", "items": { "type": "string" }, "description": "스택 dir 기준 glob — 하나라도 바뀌면 그 스택은 전체 테스트(빌드 설정·의존성·공용 리소스)" },
             "test_roots": { "type": "array", "items": { "type": "string" }, "description": "gradle-junit: 테스트 소스 루트(기본 src/test/java · src/test/kotlin)" },
             "max_selected": { "type": "integer", "minimum": 1, "description": "선택이 이보다 많으면 전체 테스트(gradle 기본 250 — 명령줄 길이)" },
-            "command": { "type": "string", "description": "선택을 넣을 명령 — {files} 자리에 선택(따옴표 붙음)이 들어간다. vitest 의 run 이 \"vitest run\" 꼴이 아니면 필요" }
+            "command": { "type": "string", "description": "선택을 넣을 명령 — {files} 자리에 선택(따옴표 붙음)이 들어간다. vitest 의 run 이 \"vitest run\" 꼴이 아니면 필요" },
+            "map": {
+              "type": "array",
+              "description": "경로 → 명령 대응표 - 있으면 관련 테스트 게이트가 어댑터 대신 이 표로 고른다(어댑터가 없는 러너 · 여러 명령으로 나눈 스위트). 바뀐 파일마다 걸리는 줄의 run 을 모아 표에 적힌 순서로 돈다. **표의 어느 줄에도 안 걸리는 변경 파일이 하나라도 있거나 fallback_full 에 걸리면 표의 명령을 전부 돈다**(모르면 좁히지 않는다) - 그래서 표는 이 스택의 시험 명령을 빠짐없이 담아야 한다",
+              "items": {
+                "type": "object",
+                "required": ["paths", "run"],
+                "properties": {
+                  "paths": { "type": "array", "items": { "type": "string" }, "description": "스택 dir 기준 glob" },
+                  "run": { "type": ["string", "array"], "items": { "type": "string" }, "description": "그 경로가 바뀌면 돌 명령(하나 또는 여럿). 빈 배열이면 「이 경로는 돌 시험이 없다」" }
+                }
+              }
+            }
           }
         },
         "lint_changed": {

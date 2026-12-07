@@ -24,7 +24,13 @@
 //              지목해도 건너뛰었다고 id 만 알린다. 그 항목은 push 전제 게이트(--dod·--related·--full)에서만 돈다.
 //                --try --stack <스택> --select <패턴> [--select …]   상태와 무관하게 그 선택만(실패한 것만 다시 · 고친 파일을 덮는 기존 테스트)
 //                --slug <slug>              이슈 브랜치가 아닌 트리(구현 레인의 작업트리)에서 어느 이슈인지 — 테스트는 --cwd 의 트리에서 돈다
-// 옵션: --stage-all(git add -A 후 검증) · --dry-run(계획만) · --stacks a,b · --cwd <dir> · --json · --no-queue
+//   --deploy-check [<커밋>] : 배포 전 확인 - 배포할 커밋(기본 HEAD)이 **전체 시험을 통과한 바로 그 커밋**인가. 판정만 한다(시험을 돌리지 않는다).
+//              main-gate.json 의 **마지막 실행**이 그 커밋을 쟀고 · PASS 이고 · 모든 스택을 돌았을 때만 exit 0. 그 밖에는 exit 1 과 사유 코드
+//              (기록 없음 · 다른 커밋 · 마지막이 FAIL · 일부 스택만 돈 기록 · 로그 없음 · 커밋 안 된 변경). 모르면 통과가 아니다(lib/gate-core.mjs deployVerdict).
+// 옵션: --stage-all(git add -A 후 검증) · --dry-run(계획만) · --stacks a,b · --cwd <dir> · --json · --no-queue · --resume
+//      --resume(--dod · --related · --full · --main): 이어 돌리기 - **같은 트리**(--main 은 같은 head)의 앞선 기록에서 통과한 명령은 다시 돌리지 않고,
+//      실패했거나 돌지 않은 명령만 돈다. 시간 초과 · 환경 요인으로 한 묶음만 깨진 게이트를 처음부터 다시 돌리지 않으려는 것이다. 트리가 한 글자라도
+//      바뀌었거나 앞선 기록의 로그가 없으면 이어 돌릴 것이 없어 처음부터 돈다. DoD 는 언제나 다시 돈다. 기록에 `resumed` 와 명령별 `carried` 가 남는다.
 //      --full·--related·--dod 의 --stacks 는 이 브랜치가 바꾼 스택을 뺄 수 없다(빼면 그 스택을 검증한 것처럼 기록이 남는다).
 // 대기열: 무거운 게이트(--full · --related · --main)는 이 PC 에서 한 번에 하나만 돈다(lib/queue.mjs) — 다른 작업공간의 게이트가 돌고 있으면
 //      먼저 온 순서대로 기다린다. 줄을 서지 않으려면 --no-queue · GATE_QUEUE=off · harness.json gate.queue=false.
@@ -39,7 +45,7 @@
 //      (lib/lint-changed.mjs — lint 설정 변경·상한 초과면 전체로 넘어가고, 바뀐 대상이 없으면 파일과 무관한 검사만 돌거나 SKIPPED 다).
 //      --full 과 --main 은 언제나 전체 lint 다.
 //      어느 쪽으로 돌았는지는 dry-run 계획 · 로그 · 기록(gate.lint_scope) · 요약의 `lint 범위` 줄에 남는다.
-import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, appendFileSync, mkdirSync, rmSync } from 'node:fs';
 import { join, relative, resolve, basename } from 'node:path';
 import { spawnSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -47,14 +53,14 @@ import { fileURLToPath } from 'node:url';
 import { locateProject, loadConfig, parseBranch, statePath, readState, writeState, stacksTouched, matchesAny, underStack, aboveStack, trackerRecordGlobs } from './lib/config.mjs';
 import { currentBranch, git, stagedFiles, untrackedFiles, changedVsHead, branchChangedFiles, pinRef } from './lib/git.mjs';
 import { fingerprintTree } from './lib/tree.mjs';
-import { parseTestCount, stripAnsi } from './lib/probe.mjs';
+import { parseTestCount, stripAnsi, failedFromOutput } from './lib/probe.mjs';
 import { resolveShell as resolveShellLib } from './lib/shell.mjs';
 import { herdrPing } from './lib/herdr.mjs';
-import { batchCommand, collectEntries, judgeTests, relatedAdapter, snapshotReports, vitestReportArgs } from './lib/dod-tests.mjs';
-import { selectRelated, relatedCommand } from './lib/related-tests.mjs';
+import { batchCommand, collectEntries, judgeTests, relatedAdapter, snapshotReports, vitestReportArgs, vitestMatches } from './lib/dod-tests.mjs';
+import { selectRelated, selectByMap, relatedCommand } from './lib/related-tests.mjs';
 import { planLint } from './lib/lint-changed.mjs';
-import { REQUIRED_KEYS } from './lib/gate-core.mjs';
-import { acquire, queueOff, queueHeld } from './lib/queue.mjs';
+import { REQUIRED_KEYS, deployVerdict } from './lib/gate-core.mjs';
+import { acquire, queueOff, queueHeld, queueStatus } from './lib/queue.mjs';
 import { killTree, killOrphans } from './lib/proctree.mjs';
 
 // ---------- 인자 ----------
@@ -62,8 +68,9 @@ const argv = process.argv.slice(2);
 const flag = n => argv.includes(n);
 const opt = n => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : null; };
 const optAll = n => argv.flatMap((a, i) => (a === n && argv[i + 1] != null ? [argv[i + 1]] : []));
-const level = flag('--try') ? 'try' : flag('--main') ? 'main' : flag('--full') ? 'full' : flag('--related') ? 'related' : flag('--dod') ? 'dod' : flag('--commit') ? 'commit' : null;
-if (!level) fail(2, '사용법: gate.mjs --commit | --dod | --related | --full | --main [--status] | --try [--ids a,b | --lane <이름> | --stack <스택> --select <패턴>…] [--slug <slug>] [--stage-all] [--dry-run] [--stacks a,b] [--no-queue] [--cwd <dir>] [--json]');
+const level = flag('--deploy-check') ? 'deploy-check' : flag('--try') ? 'try' : flag('--main') ? 'main' : flag('--full') ? 'full' : flag('--related') ? 'related' : flag('--dod') ? 'dod' : flag('--commit') ? 'commit' : null;
+if (!level) fail(2, '사용법: gate.mjs --commit | --dod | --related | --full | --main [--status] | --deploy-check [<커밋>] | --try [--ids a,b | --lane <이름> | --stack <스택> --select <패턴>…] [--slug <slug>] [--stage-all] [--dry-run] [--stacks a,b] [--resume] [--no-queue] [--cwd <dir>] [--json]');
+if (flag('--resume') && !['dod', 'related', 'full', 'main'].includes(level)) fail(2, '--resume 은 --dod · --related · --full · --main 에만 쓴다');
 const json = flag('--json');
 const cwd = resolve(opt('--cwd') ?? process.cwd());
 
@@ -76,6 +83,7 @@ function resolveShell(cfg) {
   try { return resolveShellLib(cfg); }
   catch (e) { if (e.code === 'NO_BASH') fail(2, e.message); throw e; }
 }
+
 function loadEnvFile(root, rel) {
   if (!rel) return {};
   const file = join(root, rel);
@@ -98,7 +106,8 @@ function runCmd(shell, cmd, { cwd, env, timeoutS }) {
   if (timedOut) killOrphans(r.pid, t0, t1);
   const stdout = (r.stdout ?? '').replace(/\r\n/g, '\n'), stderr = (r.stderr ?? '').replace(/\r\n/g, '\n');
   const out = stdout + (stderr ? `\n[stderr]\n${stderr}` : '');
-  return { status: timedOut ? -2 : (r.status ?? -1), out, log: clipStreams(stdout, stderr), seconds: +((Date.now() - t0) / 1000).toFixed(1), timedOut, error: r.error?.message ?? null };
+  const status = timedOut ? -2 : (r.status ?? -1);
+  return { status, out, log: clipStreams(stdout, stderr, status === 0 ? LOG_BUDGET : FAIL_LOG_BUDGET), seconds: +((Date.now() - t0) / 1000).toFixed(1), timedOut, error: r.error?.message ?? null };
 }
 /** DoD 프로브 한 건을 돌려 판정한다 — 종료 코드 · expect.pattern · expect.min_tests(분모). 게이트와 --try 가 같은 판정을 쓴다 */
 function runProbe(shell, d) {
@@ -117,17 +126,20 @@ function runProbe(shell, d) {
 
 // ---------- 기록 ----------
 /** 긴 출력은 머리와 꼬리를 남긴다 — 실패 요약과 실패한 테스트 이름은 출력 끝에 있다. 머리만 남기면 그 부분이 잘려 원인을 보려고 게이트를 다시 돌리게 된다 */
-const LOG_BUDGET = 200_000; // 명령 하나가 로그에 남기는 글자 수 — 넘치면 머리 1/4 · 꼬리 3/4
+const LOG_BUDGET = 200_000; // 통과한 명령 하나가 로그에 남기는 글자 수 — 넘치면 머리 1/4 · 꼬리 3/4
+// 실패한 명령은 거의 통째로 남긴다 - 실패 줄을 출력 가운데에 찍고 끝에 다시 모아 주지 않는 러너(TAP)가 있어, 앞뒤만 남기면 실패 이름이 사라진다
+// (2026-12 실측: 70만 자 출력의 가운데 50만 자가 잘려 실패 3건 중 이름이 남은 것은 일부였고, 이름을 보려고 90분짜리 게이트를 다시 돌렸다)
+const FAIL_LOG_BUDGET = 5_000_000;
 function clip(out, budget = LOG_BUDGET) {
   if (out.length <= budget) return out;
   const head = Math.floor(budget / 4), tail = budget - head;
   return `${out.slice(0, head)}\n…(가운데 ${out.length - budget}자 생략 — 전체 ${out.length}자 중 앞 ${head}자 · 뒤 ${tail}자만 남긴다)…\n${out.slice(-tail)}`;
 }
 /** 표준 출력과 표준 오류를 따로 자른다 — 합쳐서 자르면 긴 stderr 가 stdout 끝의 실패 요약을 밀어낸다. 짧은 쪽은 그대로 두고 남는 몫을 긴 쪽에 준다 */
-function clipStreams(stdout, stderr) {
-  if (!stderr) return clip(stdout);
-  const half = LOG_BUDGET / 2;
-  const so = clip(stdout, LOG_BUDGET - Math.min(stderr.length, half)), se = clip(stderr, LOG_BUDGET - Math.min(stdout.length, half));
+function clipStreams(stdout, stderr, budget = LOG_BUDGET) {
+  if (!stderr) return clip(stdout, budget);
+  const half = budget / 2;
+  const so = clip(stdout, budget - Math.min(stderr.length, half)), se = clip(stderr, budget - Math.min(stdout.length, half));
   return `${so}\n[stderr]\n${se}`;
 }
 /**
@@ -144,6 +156,54 @@ function failedTests(read) {
   if (!bad.length) return null;
   return { suites: bad.length, tests: bad.reduce((n, e) => n + e.failed, 0), names: bad.slice(0, FAILED_NAMES_MAX).map(e => e.name) };
 }
+const outputLine = (k, f) => `${k.replace(/#0$/, '')}: 실패 줄 ${f.tests}개 - ${f.names.slice(0, 5).join(' · ')}${f.tests > 5 ? ` 외 ${f.tests - 5}개` : ''}`;
+
+/**
+ * 이어 돌리기(--resume)가 그대로 쓸 수 있는 통과 명령 - key(`<스택>.<단계>#<순번>`) → 앞선 기록의 명령 항목.
+ * 같은 대상(같은 트리 · --main 은 같은 head)을 잰 기록이고 그 로그가 기록과 같은 채로 남아 있을 때만 쓴다. 아니면 빈 표와 까닭(처음부터 돈다).
+ * 명령 문자열까지 같아야 쓴다(그 대조는 쓰는 자리에서) - 설정이 바뀌어 다른 명령이 된 단계의 옛 통과를 싣지 않는다.
+ */
+function carryOf(rec, same) {
+  const none = why => ({ map: new Map(), why });
+  if (!rec || !Array.isArray(rec.cmds)) return none('앞선 기록에 명령별 결과가 없다');
+  if (!same(rec)) return none('앞선 기록이 지금과 다른 트리(또는 다른 단계)를 쟀다');
+  const logFile = rec.log ? join(configRoot, rec.log) : null;
+  if (!logFile || !existsSync(logFile)) return none('앞선 기록의 로그가 없다');
+  if (rec.log_sha256 && sha256(readFileSync(logFile)) !== rec.log_sha256) return none('앞선 기록의 로그가 기록과 다르다');
+  const map = new Map(rec.cmds.filter(c => c?.verdict === 'PASS' && typeof c.key === 'string' && typeof c.cmd === 'string').map(c => [c.key, c]));
+  return map.size ? { map, why: null } : none('앞선 기록에 통과한 명령이 없다');
+}
+
+/**
+ * 흔들림 가르기 - 실패한 스위트·파일만 같은 트리에서 **한 번** 따로 다시 돌린다. 게이트 판정은 바꾸지 않는다(FAIL 그대로다).
+ * 다시 돌려 통과하면 「흔들림 의심」으로 따로 적는다 - 진짜 결함인지 보려고 게이트를 통째로 다시 돌리던 일을 줄이려는 것이다
+ * (2026-12 실측: 무거운 게이트 실패의 28~32% 가 같은 트리에서 다시 돌리니 통과했다).
+ * 골라 돌릴 수 있는 스택(러너 어댑터)에서, 실패가 gate.flaky_rerun_max 개 이하일 때만 한다 - 많이 깨졌으면 흔들림이 아니다.
+ * @returns {{names:string[], rerun:'PASS'|'FAIL'|'UNKNOWN', seconds:number}|null} UNKNOWN = 다시 돌린 실행이 그 시험을 돌지 못했다(리포트 없음 등)
+ */
+function flakyRerun({ shell, label, tag, dt, dir, env, names, chunks, logDir, target }) {
+  const max = cfg.gate.flaky_rerun_max ?? 10;
+  if (!max || !dt || !names?.length || names.length > max) return null;
+  const reportPath = dt.adapter === 'vitest' ? join(logDir, `${tag}-${label}-flaky.vitest.json`) : null;
+  if (reportPath) rmSync(reportPath, { force: true });
+  const cmd = batchCommand(dt, names, reportPath);
+  console.error(`[gate] ${label} 실패한 ${names.length}개만 다시 돌린다(흔들림 가르기 - 판정은 바뀌지 않는다): ${cmd}`);
+  const before = snapshotReports(dt, dir);
+  const since = Date.now();
+  const r = runCmd(shell, cmd, { cwd: dir, env, timeoutS: cfg.gate.timeout_s });
+  const got = collectEntries(dt, dir, { reportPath, exit: r.status, since, before });
+  if (reportPath) rmSync(reportPath, { force: true });
+  const hit = n => got.filter(e => (dt.adapter === 'vitest' ? vitestMatches(n, e.name) : e.name === n));
+  const rerun = names.some(n => hit(n).some(e => e.failed > 0)) ? 'FAIL' : r.status === 0 && names.every(n => hit(n).some(e => e.passed > 0)) ? 'PASS' : 'UNKNOWN';
+  chunks.push(`\n## ${label} 흔들림 가르기 $ ${cmd}\n## exit=${r.status} ${r.seconds}s${r.timedOut ? ' TIMEOUT' : ''} → 다시 돌린 결과 ${rerun}(게이트 판정은 FAIL 그대로)\n${r.log}\n`);
+  // 흔들린 시험의 목록 - 자주 나오는 이름을 모아 고칠 차례를 정하는 데 쓴다. 남기지 못해도 게이트는 그대로 간다
+  if (rerun === 'PASS') { try { appendFileSync(join(configRoot, cfg.runtime_dir, 'flaky.jsonl'), JSON.stringify({ at: nowIso(), level, stack: label, names, ...target }) + '\n', 'utf8'); } catch { /* 목록일 뿐이다 */ } }
+  return { names, rerun, seconds: r.seconds };
+}
+const flakyLine = (n, f) => f.rerun === 'PASS' ? `${n}: 실패한 ${f.names.length}개를 같은 트리에서 따로 다시 돌리니 통과했다 - 흔들림 의심(판정은 FAIL 그대로 · 이어 돌리려면 --resume): ${f.names.slice(0, 5).join(', ')}`
+  : f.rerun === 'FAIL' ? `${n}: 실패한 ${f.names.length}개를 따로 다시 돌려도 실패 - 흔들림이 아니다`
+    : `${n}: 실패한 ${f.names.length}개를 따로 다시 돌렸지만 결과를 읽지 못했다 - 로그를 볼 것`;
+
 const failedLine = (n, f) => `${n}: 스위트·파일 ${f.suites}개 · 테스트 ${f.tests}건 — ${f.names.slice(0, 10).join(', ')}${f.suites > 10 ? ` 외 ${f.suites - 10}개` : ''}`;
 
 // ---------- 대기열 ----------
@@ -192,6 +252,7 @@ let cfg; try { cfg = loadConfig(proj.configPath); } catch (e) { fail(2, `harness
 const root = proj.toplevel;
 const configRoot = proj.configRoot;
 const branch = currentBranch(root);
+if (level === 'deploy-check') runDeployCheck(); // 판정만 하는 경로 - 끝나면 프로세스를 끝낸다
 if (level === 'main') await runMainGate(); // 이슈 상태와 무관한 경로 — 끝나면 프로세스를 끝낸다
 if (level === 'try') runTry(); // 기록을 남기지 않는 경로 — 끝나면 프로세스를 끝낸다
 const parsed = parseBranch(branch, cfg);
@@ -231,15 +292,18 @@ const probeItems = probes.filter(d => !testItems.includes(d));
 const byStack = new Map();
 for (const d of testItems) byStack.set(d.tests.stack, [...(byStack.get(d.tests.stack) ?? []), d]);
 
-/** 관련 테스트 게이트의 스택 test 단계 — {mode, select, reason, cmd} · cmd=null 이면 돌 것이 없다 */
+/** 관련 테스트 게이트의 스택 test 단계 — {mode, select, reason, cmds, via?} · cmds 가 비면 돌 것이 없다 */
 function relatedPlan(name) {
   const s = cfg.stacks[name];
-  if (!s.test) return { mode: 'none', select: [], reason: 'test 명령 없음', cmd: null };
   const dt = relatedAdapter(s);
-  if (!dt) return { mode: 'full', select: [], reason: 'related.adapter 가 없어 관련 테스트를 고를 수 없다 → 전체 테스트', cmd: s.test };
+  // 경로 → 명령 대응표가 있으면 그것으로 고른다(어댑터가 없는 러너 · 여러 명령으로 나눈 스위트). 표에 없는 경로가 바뀌면 표의 명령을 전부 돈다
+  if (Array.isArray(s.related?.map)) return { ...selectByMap({ files: underStack(branchCode, s.dir), related: s.related, adapter: dt?.adapter }), via: 'map' };
+  if (!s.test) return { mode: 'none', select: [], reason: 'test 명령 없음', cmds: [] };
+  // 고를 수단이 없는 스택은 test 명령만 그대로 돈다. extra 에 나눠 둔 시험 묶음은 여기서 돌지 않는다(--main 의 몫) - 「전체」라고 적지 않는다
+  if (!dt) return { mode: 'full', select: [], reason: 'related.adapter 도 related.map 도 없어 시험을 고를 수 없다 → 이 스택의 test 명령을 그대로 돈다(extra 는 --main 에서)', cmds: [s.test] };
   const r = selectRelated({ adapter: dt.adapter, stackDir: resolve(root, s.dir), files: underStack(branchCode, s.dir), related: s.related });
   const cmd = r.mode === 'full' ? s.test : r.mode === 'selected' ? relatedCommand({ adapter: dt.adapter, run: dt.run, select: r.select, related: s.related }) : null;
-  return { ...r, cmd };
+  return { ...r, cmds: cmd ? [cmd] : [] };
 }
 const relatedPlans = level === 'related' ? Object.fromEntries(stackNames.map(n => [n, relatedPlan(n)])) : {};
 
@@ -258,7 +322,7 @@ const lintScope = l => ({ mode: l.mode, files: l.files, reason: l.reason });
 
 if (flag('--dry-run')) {
   const dodBatches = Object.fromEntries([...byStack].map(([n, items]) => [n, { ids: items.map(d => d.id), cmd: batchCommand(relatedAdapter(cfg.stacks[n]), items.flatMap(d => d.tests.select), `<runtime>/gate/<slug>-${n}-dod.vitest.json`) }]));
-  const plan = { level, branch, keys: parsed ? parsed.keys : [], changed_files: changed.length, stacks: Object.fromEntries(stackNames.map(n => [n, Object.fromEntries(steps.map(s => [s, s === 'test' && level === 'related' ? relatedPlans[n].cmd : s === 'lint' && lintPlans[n] ? (lintPlans[n].cmds.join(' && ') || null) : cfg.stacks[n][s] ?? null]))])), lint_scope: Object.keys(lintPlans).length ? Object.fromEntries(Object.entries(lintPlans).map(([n, l]) => [n, lintScope(l)])) : undefined, related: level === 'related' ? Object.fromEntries(Object.entries(relatedPlans).map(([n, r]) => [n, { mode: r.mode, reason: r.reason, selected: r.select.length }])) : undefined, dod_probes: probes.map(d => ({ id: d.id, probe: d.probe ?? null, tests: d.tests ?? null, cwd: d.cwd ?? null })), dod_batches: dodBatches, dod_held_out: heldOut.map(d => d.id), dod_human: humans.map(d => d.id), shell: shell.name };
+  const plan = { level, branch, keys: parsed ? parsed.keys : [], changed_files: changed.length, stacks: Object.fromEntries(stackNames.map(n => [n, Object.fromEntries(steps.map(s => [s, s === 'test' && level === 'related' ? (relatedPlans[n].cmds.join(' && ') || null) : s === 'lint' && lintPlans[n] ? (lintPlans[n].cmds.join(' && ') || null) : cfg.stacks[n][s] ?? null]))])), lint_scope: Object.keys(lintPlans).length ? Object.fromEntries(Object.entries(lintPlans).map(([n, l]) => [n, lintScope(l)])) : undefined, related: level === 'related' ? Object.fromEntries(Object.entries(relatedPlans).map(([n, r]) => [n, { mode: r.mode, reason: r.reason, selected: r.select.length }])) : undefined, dod_probes: probes.map(d => ({ id: d.id, probe: d.probe ?? null, tests: d.tests ?? null, cwd: d.cwd ?? null })), dod_batches: dodBatches, dod_held_out: heldOut.map(d => d.id), dod_human: humans.map(d => d.id), shell: shell.name };
   console.log(json ? JSON.stringify(plan, null, 2) : `[gate] dry-run ${level}\n` + JSON.stringify(plan, null, 2));
   process.exit(0);
 }
@@ -272,9 +336,14 @@ if (level === 'commit' && prev && ['full', 'related', 'dod'].includes(prev.level
   process.exit(0);
 }
 
+// 이어 돌리기(--resume): 같은 트리 · 같은 단계의 앞선 기록에서 통과한 명령은 다시 돌리지 않는다
+const carry = flag('--resume') ? carryOf(prev, r => r.level === level && r.tree === tree) : { map: new Map(), why: null };
+if (flag('--resume') && carry.why) console.error(`[gate] --resume: 이어 돌릴 것이 없다(${carry.why}) - 처음부터 돈다`);
+
 const t0 = Date.now();
 const logChunks = [`# caseworker gate ${level} · ${branch} · ${nowIso()} · tree ${tree}\n`];
 if (queueWaitS >= 1) logChunks.push(`# queue wait ${queueWaitS}s\n`);
+if (flag('--resume')) logChunks.push(`# resume: ${carry.why ? `이어 돌릴 것이 없다(${carry.why})` : `같은 트리의 ${prev.at} 기록에서 통과한 명령 ${carry.map.size}개는 다시 돌리지 않는다`}\n`);
 const results = { compile: 'NOT_RUN', lint: 'NOT_RUN', build: 'NOT_RUN', test: 'NOT_RUN', extra: 'NOT_RUN', dod: 'NOT_RUN' };
 const perKey = { compile: [], lint: [], build: [], test: [], extra: [] };
 const stacksOut = {};
@@ -286,9 +355,12 @@ const harvest = Object.create(null); // 전량·관련: 스택 test 단계의 �
 // 고른 테스트만 돈 리포트(관련 테스트 선택)로 판정하면 항목의 선택 중 돌지 않은 테스트가 빠진다: 실패할 테스트가 안 돌아 PASS 가 되거나, 통과 건수가 모자라 FAIL 이 된다
 const harvestWhole = new Set();
 const relatedOut = {}; // 관련 테스트: 스택별 {mode, selected, tests, failed, reason} — 기록·요약에 남겨 "검사 0" 을 드러낸다
-for (const [n, r] of Object.entries(relatedPlans)) relatedOut[n] = { mode: r.mode, selected: r.select.length, tests: 0, failed: 0, reason: r.reason };
+for (const [n, r] of Object.entries(relatedPlans)) relatedOut[n] = { mode: r.mode, selected: r.select.length, tests: 0, failed: 0, reason: r.reason, ...(r.via ? { via: r.via } : {}) };
 const lintOut = {}; // lint_changed 가 있는 스택: {mode, files, reason} — lint 단계에 이른 스택만(프로브 FAIL 로 건너뛴 스택은 없다). 좁혀 돈 초록·돌리지 않은 것을 전체 lint 의 초록과 구분해 남긴다
 const failedOut = {}; // 스택별 실패한 스위트·파일 이름 — test 단계가 실패했을 때만(판정에는 쓰지 않는다)
+const failedLines = {}; // 실패한 명령(`<스택>.<단계>#<순번>`)의 출력에서 뽑은 실패 줄 - 리포트를 읽지 못하는 러너도 이름이 남는다(판정에는 쓰지 않는다)
+const flakyOut = {}; // 스택별 흔들림 가르기 결과 {names, rerun, seconds} - 판정에는 쓰지 않는다
+const cmdsOut = []; // 명령별 결과 [{key, cmd, verdict, seconds, at, carried?, timed_out?}] - --resume 이 다음 실행에서 읽는다
 const timedOut = []; // 시간 상한(gate.timeout_s)에 걸려 죽은 단계 — 「테스트가 깨졌다」와 「시간이 모자랐다」를 요약에서 가른다
 
 let dodPass = 0, dodFail = 0;
@@ -321,42 +393,66 @@ for (const name of stackNames) {
     if (rp) logChunks.push(`\n## ${name}.related mode=${rp.mode} selected=${rp.select.length} — ${rp.reason}\n${rp.select.slice(0, 400).join('\n')}\n`);
     const lp = step === 'lint' ? lintPlans[name] : null;
     if (lp) { logChunks.push(`\n## ${name}.lint 범위 mode=${lp.mode} files=${lp.files} — ${lp.reason}\n`); lintOut[name] = lintScope(lp); }
-    let cmds = rp ? (rp.cmd ? [rp.cmd] : []) : lp ? lp.cmds : step === 'extra' ? (s.extra ?? []) : (s[step] ? [s[step]] : []);
+    let cmds = rp ? rp.cmds : lp ? lp.cmds : step === 'extra' ? (s.extra ?? []) : (s[step] ? [s[step]] : []);
     if (!cmds.length) { stacksOut[name][step] = 'SKIPPED'; perKey[step].push('SKIPPED'); continue; }
     // test 명령이 러너 어댑터의 run 과 같을 때만 거둔다(다른 명령이면 리포트가 같은 모집단이라는 보장이 없다) — vitest 는 JSON 리포터를 덧붙인다
     // 관련 테스트는 게이트가 어댑터로 만든 명령이라 리포트 모양이 같다 — 거두어 DoD 판정과 "관련 테스트 N건" 에 쓴다
     const dt = relatedAdapter(s);
-    const reuse = step === 'test' && !!dt && ((level === 'full' && byStack.has(name) && cmds.length === 1 && cmds[0].trim() === dt.run.trim()) || (rp && rp.mode !== 'none' && (rp.mode === 'selected' || cmds[0].trim() === dt.run.trim())));
+    const reuse = step === 'test' && !!dt && ((level === 'full' && byStack.has(name) && cmds.length === 1 && cmds[0].trim() === dt.run.trim()) || (rp && rp.via !== 'map' && rp.mode !== 'none' && (rp.mode === 'selected' || cmds[0].trim() === dt.run.trim())));
     const reportPath = reuse && dt.adapter === 'vitest' ? join(logDir, `${parsed.slug}-${name}-${level}.vitest.json`) : null;
     if (reportPath) { rmSync(reportPath, { force: true }); cmds = [cmds[0] + vitestReportArgs(reportPath)]; }
     const since = Date.now();
-    let verdict = 'PASS', lastExit = 0;
-    for (const cmd of cmds) {
+    let verdict = 'PASS', lastExit = 0, lastTimedOut = false, carriedHere = 0, lastFo = null;
+    for (const [i, cmd] of cmds.entries()) {
+      const key = `${name}.${step}#${i}`;
+      const c = carry.map.get(key);
+      if (c && c.cmd === cmd) {
+        // 같은 트리에서 이미 통과한 명령 - 다시 돌리지 않고, 언제 통과했는지와 함께 그 기록을 싣는다
+        cmdsOut.push({ key, cmd, verdict: 'PASS', seconds: c.seconds, at: c.at, carried: true });
+        logChunks.push(`\n## ${name}.${step} $ ${cmd}\n## 이어 돌리기: 같은 트리에서 ${c.at} 에 통과한 기록을 쓴다(다시 돌리지 않았다)\n`);
+        carriedHere++;
+        continue;
+      }
       console.error(`[gate] ${name}.${step}: ${cmd}`);
       const r = runCmd(shell, cmd, { cwd: dir, env, timeoutS: cfg.gate.timeout_s });
       logChunks.push(`\n## ${name}.${step} $ ${cmd}\n## exit=${r.status} ${r.seconds}s${r.timedOut ? ' TIMEOUT' : ''}${r.error ? ' error=' + r.error : ''}\n${r.log}\n`);
-      lastExit = r.status;
+      cmdsOut.push({ key, cmd, verdict: r.status === 0 ? 'PASS' : 'FAIL', seconds: r.seconds, at: nowIso(), ...(r.timedOut ? { timed_out: true } : {}) });
+      lastExit = r.status; lastTimedOut = r.timedOut;
       if (r.timedOut) timedOut.push(`${name}.${step}`);
-      if (r.status !== 0) { verdict = 'FAIL'; console.error(`[gate] ${name}.${step} FAIL (exit ${r.status}${r.timedOut ? ', timeout' : ''})`); break; }
+      if (r.status !== 0) {
+        verdict = 'FAIL';
+        console.error(`[gate] ${name}.${step} FAIL (exit ${r.status}${r.timedOut ? ', timeout' : ''})`);
+        // 실패 줄은 자르기 전의 출력에서 뽑는다 - 로그에는 앞뒤만 남을 수 있다
+        if (step === 'test' || step === 'extra') { lastFo = failedFromOutput(r.out, { cwd: dir }); if (lastFo) failedLines[key] = { tests: lastFo.tests, names: lastFo.names }; }
+        break;
+      }
     }
-    if (reuse) {
+    // 리포트는 이 단계의 명령을 이번에 실제로 돌렸을 때만 읽는다 - 이어 돌리기로 건너뛴 명령의 리포트는 지난 실행(또는 그 뒤의 다른 실행) 것이다
+    const ranHere = carriedHere === 0;
+    if (reuse && ranHere) {
       harvest[name] = collectEntries(dt, dir, { reportPath, exit: lastExit, since });
       if (!rp || rp.mode === 'full') harvestWhole.add(name);
     }
     if (step === 'test' && verdict === 'FAIL' && dt) {
       // 이번 실행의 리포트만 — gradle 은 exit≠0 이면 실행 뒤에 쓰인 XML 만 읽는다(collectEntries). 리포트가 없으면(컴파일 실패·시간 초과) 비워 둔다.
       // vitest 는 위에서 DoD 판정 때문에 리포터를 붙인 실행(reuse)만 읽는다 — 이름을 읽자고 명령에 인자를 덧붙이지 않는다
-      const f = failedTests(() => reuse ? harvest[name] : dt.adapter === 'gradle-junit' ? collectEntries(dt, dir, { exit: lastExit, since }) : null);
+      const f = failedTests(() => reuse && ranHere ? harvest[name] : dt.adapter === 'gradle-junit' ? collectEntries(dt, dir, { exit: lastExit, since }) : null);
       if (f) failedOut[name] = f;
+      // 흔들림 가르기 - 시간 초과가 아닐 때, 이름을 다 아는 실패만(리포트의 스위트·파일 · vitest 는 출력의 파일 줄)
+      const names = f ? (f.names.length === f.suites ? f.names : null) : dt.adapter === 'vitest' ? lastFo?.files : null;
+      const fl = lastTimedOut ? null : flakyRerun({ shell, label: name, tag: parsed.slug, dt, dir, env, names, chunks: logChunks, logDir, target: { tree } });
+      if (fl) flakyOut[name] = fl;
     }
-    if (rp) {
+    if (rp && ranHere) {
       const got = harvest[name] ?? [];
-      relatedOut[name] = { mode: rp.mode, selected: rp.select.length, tests: got.reduce((n, e) => n + e.passed + e.failed, 0), failed: got.reduce((n, e) => n + e.failed, 0), reason: rp.reason };
-    }
+      relatedOut[name] = { mode: rp.mode, selected: rp.select.length, tests: got.reduce((n, e) => n + e.passed + e.failed, 0), failed: got.reduce((n, e) => n + e.failed, 0), reason: rp.reason, ...(rp.via ? { via: rp.via } : {}) };
+    } else if (rp && prev?.related?.[name]) relatedOut[name] = prev.related[name]; // 이어 돌리기 - 건수는 그 명령을 실제로 돈 앞선 기록의 것
     stacksOut[name][step] = verdict;
     perKey[step].push(verdict);
   }
 }
+// 프로브 FAIL 로 스택 단계를 건너뛴 이어 돌리기 - 앞선 통과 기록을 잃지 않게 그대로 다시 싣는다(같은 트리다)
+if (probeFailed) for (const c of carry.map.values()) cmdsOut.push({ key: c.key, cmd: c.cmd, verdict: 'PASS', seconds: c.seconds, at: c.at, carried: true });
 if (!probeFailed) for (const step of steps) {
   const vs = perKey[step];
   results[step] = vs.includes('FAIL') ? 'FAIL' : vs.includes('PASS') ? 'PASS' : 'SKIPPED';
@@ -424,14 +520,16 @@ for (const d of latest.dod ?? []) {
   if (j && (j.probe ?? null) === (d.probe ?? null) && JSON.stringify(j.tests ?? null) === JSON.stringify(d.tests ?? null)) { d.last = j.last; d.at = j.at; }
 }
 // 실패했을 때 로그를 열기 전에 볼 것 — 실패한 스위트·파일 이름과 시간 상한에 걸린 단계
-const whyFailed = { ...(Object.keys(failedOut).length ? { failed_tests: failedOut } : {}), ...(timedOut.length ? { timed_out: timedOut } : {}) };
+const whyFailed = { ...(Object.keys(failedOut).length ? { failed_tests: failedOut } : {}), ...(Object.keys(failedLines).length ? { failed_output: failedLines } : {}), ...(Object.keys(flakyOut).length ? { flaky: flakyOut } : {}), ...(timedOut.length ? { timed_out: timedOut } : {}) };
+const carriedN = cmdsOut.filter(c => c.carried).length;
+const resumeNote = carriedN ? { resumed: { carried: carriedN, from: prev.at } } : {};
 const lintNote = Object.keys(lintOut).length ? { lint_scope: lintOut } : {};
 latest.gate = {
-  level, tree, results, stacks: stacksOut, dod: dodSummary, ...(level === 'related' ? { related: relatedOut } : {}), ...lintNote, ...whyFailed,
+  level, tree, results, stacks: stacksOut, dod: dodSummary, ...(level === 'related' ? { related: relatedOut } : {}), ...lintNote, ...whyFailed, cmds: cmdsOut, ...resumeNote,
   log: logRel, log_sha256: sha256(Buffer.from(logText, 'utf8')), duration_s, ...(queueWaitS != null ? { queue_wait_s: queueWaitS } : {}), at,
   full_at: level === 'full' ? at : (prev && prev.tree === tree ? prev.full_at ?? null : null),
 };
-latest.history = [...(latest.history ?? []), { stage: 'gate', at, note: `${level} ${overall} ${duration_s}s${queueWaitS >= 1 ? ` wait ${queueWaitS}s` : ''}` }];
+latest.history = [...(latest.history ?? []), { stage: 'gate', at, note: `${level} ${overall} ${duration_s}s${queueWaitS >= 1 ? ` wait ${queueWaitS}s` : ''}${carriedN ? ` resume ${carriedN}` : ''}` }];
 writeState(sPath, latest);
 try { pinRef(`refs/harness/${parsed.slug}/gate`, tree, root); } catch (e) { console.error(`[gate] ref 고정 실패(무시): ${e.message}`); }
 // Herdr 사이드바·알림(Herdr 밖이면 무동작). FAIL 은 사람을 부르고(request), 전량 PASS 는 끝났다고 알린다(done).
@@ -439,15 +537,18 @@ herdrPing(cwd, `gate ${level} ${overall}`, overall === 'FAIL'
   ? { title: `${latest.keys.join(',')} gate ${level} FAIL`, body: Object.entries(results).filter(([, v]) => v === 'FAIL').map(([k]) => k).join(', ') || 'FAIL', sound: 'request' }
   : pushLevel ? { title: `${latest.keys.join(',')} gate ${level} PASS`, body: `${duration_s}s · push 가능`, sound: 'done' } : null);
 
-const summary = { level, overall, tree, results, stacks: stacksOut, ...(level === 'related' ? { related: relatedOut } : {}), ...lintNote, ...whyFailed, dod: dodSummary, ...(warnings.length ? { warnings } : {}), duration_s, ...(queueWaitS != null ? { queue_wait_s: queueWaitS } : {}), log: logRel, state: relative(configRoot, sPath).replace(/\\/g, '/') };
+const summary = { level, overall, tree, results, stacks: stacksOut, ...(level === 'related' ? { related: relatedOut } : {}), ...lintNote, ...whyFailed, ...resumeNote, dod: dodSummary, ...(warnings.length ? { warnings } : {}), duration_s, ...(queueWaitS != null ? { queue_wait_s: queueWaitS } : {}), log: logRel, state: relative(configRoot, sPath).replace(/\\/g, '/') };
 if (json) console.log(JSON.stringify(summary, null, 2));
 else {
   console.log(`[gate] ${level} ${overall} · ${duration_s}s${queueWaitS >= 1 ? ` (대기 ${queueWaitS}s)` : ''} · tree ${tree.slice(0, 12)} · dod ${dodSummary}`);
   for (const [k, v] of Object.entries(results)) console.log(`  ${k.padEnd(8)} ${v}`);
-  for (const [n, r] of Object.entries(relatedOut)) console.log(`  related  ${n}: ${r.mode} · 클래스/파일 ${r.selected} · 테스트 ${r.tests}건${r.failed ? ` · 실패 ${r.failed}` : ''} — ${r.reason}`);
+  if (carriedN) console.log(`  이어돌림 명령 ${carriedN}개는 같은 트리의 앞선 기록(${prev.at})에서 통과한 것을 썼다 - 이번에 돈 것은 나머지뿐이다`);
+  for (const [n, r] of Object.entries(relatedOut)) console.log(`  related  ${n}: ${r.mode} · ${r.via === 'map' ? `대응표 명령 ${r.selected}개` : `클래스/파일 ${r.selected} · 테스트 ${r.tests}건`}${r.failed ? ` · 실패 ${r.failed}` : ''} — ${r.reason}`);
   for (const [n, l] of Object.entries(lintOut)) console.log(`  lint 범위 ${n}: ${l.mode === 'changed' ? `${l.reason}만` : l.reason}${l.mode === 'full' ? '' : ' · 전체 lint 는 --full·--main 에서'}`);
   for (const [n, f] of Object.entries(failedOut)) console.log(`  실패     ${failedLine(n, f)}`);
-  if (timedOut.length) console.log(`  시간초과 ${timedOut.join(', ')} — gate.timeout_s=${cfg.gate.timeout_s} 에 걸려 중단됐다(테스트 실패와 다르다)`);
+  for (const [k, f] of Object.entries(failedLines)) console.log(`  실패줄   ${outputLine(k, f)}`);
+  for (const [n, f] of Object.entries(flakyOut)) console.log(`  흔들림   ${flakyLine(n, f)}`);
+  if (timedOut.length) console.log(`  시간초과 ${timedOut.join(', ')} — gate.timeout_s=${cfg.gate.timeout_s} 에 걸려 중단됐다(테스트 실패와 다르다 · 통과한 명령은 두고 나머지만 다시: --resume)`);
   console.log(`  log      ${logRel}`);
   if (level === 'commit' && duration_s > cfg.gate.commit_budget_s) console.log(`  ⚠ 경량 게이트 목표 ${cfg.gate.commit_budget_s}s 초과`);
   if (level === 'related') console.log(`  전체 스위트·build·extra 는 ${cfg.default_branch} 에서 배치로: gate.mjs --main (여러 이슈를 머지한 뒤 1회)`);
@@ -516,6 +617,9 @@ function runTry() {
     process.exit(0);
   }
   const shell = resolveShell(cfg);
+  // 이 확인은 줄을 서지 않는다 - 그래서 이 PC 에서 무거운 게이트가 도는 중이면 겹쳐 돈다. 막지는 않고 알린다: 겹치면 그 게이트의 시험이 시간 초과 · 공유 자원 충돌로 깨질 수 있다
+  const heavy = queueOff() ? null : queueStatus().holder;
+  if (heavy) console.error(`[gate] ⚠ 지금 이 PC 에서 무거운 게이트가 돌고 있다: ${heavy.project ?? '?'} 의 ${heavy.what ?? '?'} (pid ${heavy.pid} · ${heavy.since} 부터). 이 확인은 줄을 서지 않아 겹쳐 돈다 - 자기 시험 몇 개가 아니라 큰 묶음이면 그 게이트가 끝난 뒤에 돌리거나 queue-run.mjs 로 줄을 세울 것`);
   const t0 = Date.now();
   const logDir = join(configRoot, cfg.runtime_dir, 'gate');
   mkdirSync(logDir, { recursive: true });
@@ -566,7 +670,7 @@ function runTry() {
   // id·slug 는 임의 문자열이다 — 공백 등이 들어 있으면 따옴표로 감싸야 그대로 붙여 넣어도 같은 항목을 가리킨다(D1 꼴이면 그대로 둔다)
   const arg = v => (/^[\w.,:-]+$/.test(v) ? v : `'${String(v).replace(/'/g, `'\\''`)}'`);
   const rerunItems = failedIds.length ? `${self}${opt('--slug') ? ` --slug ${arg(opt('--slug'))}` : ''} --ids ${arg(failedIds.join(','))}${where}` : null;
-  const summary = { level: 'try', overall, recorded: false, items: out, ...(Object.keys(failedOut).length ? { failed_tests: failedOut, rerun } : {}), ...(rerunItems ? { rerun_items: rerunItems } : {}), ...(timedOut.length ? { timed_out: timedOut } : {}), ...heldNote, duration_s, log };
+  const summary = { level: 'try', overall, recorded: false, items: out, ...(Object.keys(failedOut).length ? { failed_tests: failedOut, rerun } : {}), ...(rerunItems ? { rerun_items: rerunItems } : {}), ...(timedOut.length ? { timed_out: timedOut } : {}), ...(heavy ? { heavy_running: { project: heavy.project ?? null, what: heavy.what ?? null, pid: heavy.pid, since: heavy.since ?? null } } : {}), ...heldNote, duration_s, log };
   if (json) console.log(JSON.stringify(summary, null, 2));
   else {
     console.log(`[gate] try ${overall} · ${duration_s}s · 항목 ${out.filter(o => o.verdict === 'PASS').length}/${out.length} — 상태·판정을 기록하지 않는다(로그만 남긴다 · push 전 게이트가 아니다)`);
@@ -592,8 +696,10 @@ async function runMainGate() {
   const since = rec.last_pass?.head;
   const pending = since ? git(['log', '--first-parent', '--format=%h %s', `${since}..HEAD`], { cwd: root, allowFail: true }).out.split('\n').filter(Boolean) : null;
   if (flag('--status')) {
-    const st = { last: rec.last, last_pass: rec.last_pass, head, pending_commits: pending ? pending.length : null, pending: (pending ?? []).slice(0, 30) };
-    console.log(json ? JSON.stringify(st, null, 2) : `[gate] main 마지막 ${rec.last ? `${rec.last.overall} ${rec.last.head.slice(0, 8)} @${rec.last.at}` : '기록 없음'} · 마지막 PASS ${since ? since.slice(0, 8) : '없음'} · 그 뒤 커밋 ${pending ? pending.length : '?'}개`);
+    // 배포해도 되는지는 여기 값들을 손으로 견주지 말고 deploy 로 본다 - 마지막 PASS(last_pass) 뒤에 FAIL 이 있을 수 있고, 일부 스택만 돈 기록일 수 있다
+    const dv = deployVerdict({ cfg, configRoot, root, commit: 'HEAD' });
+    const st = { last: rec.last, last_pass: rec.last_pass, head, pending_commits: pending ? pending.length : null, pending: (pending ?? []).slice(0, 30), deploy: { ok: dv.ok, code: dv.code, reason: dv.reason } };
+    console.log(json ? JSON.stringify(st, null, 2) : `[gate] main 마지막 ${rec.last ? `${rec.last.overall}${rec.last.partial ? '(일부 스택)' : ''} ${rec.last.head.slice(0, 8)} @${rec.last.at}` : '기록 없음'} · 마지막 PASS ${since ? since.slice(0, 8) : '없음'} · 그 뒤 커밋 ${pending ? pending.length : '?'}개\n  배포 확인(HEAD ${head.slice(0, 8)}): ${dv.code} - ${dv.reason}`);
     process.exit(0);
   }
   if (branch !== cfg.default_branch && !flag('--any-branch')) fail(2, `--main 은 ${cfg.default_branch} 에서 돈다(지금 ${branch ?? '(detached)'}) — 머지·push 뒤 ${cfg.default_branch} 를 checkout 하고 실행할 것`);
@@ -603,6 +709,9 @@ async function runMainGate() {
   if (dirty.length) fail(2, `작업트리가 깨끗하지 않다(${dirty.slice(0, 5).join(', ')}) — 커밋된 ${cfg.default_branch} 만 잰다`);
   const names = opt('--stacks') ? opt('--stacks').split(',').map(s => s.trim()).filter(Boolean) : Object.keys(cfg.stacks);
   for (const n of names) if (!cfg.stacks[n]) fail(2, `알 수 없는 스택 "${n}"`);
+  // 일부 스택만 도는 실행 - 그 PASS 는 「전체 통과」가 아니다. 기록에 partial 로 남기고 마지막 PASS(last_pass)를 옮기지 않으며 배포 확인도 받지 않는다
+  // (2026-12 실측: 전체 실행이 FAIL 한 6분 뒤 화면 스택만 돈 PASS 가 같은 head 의 「마지막 PASS」로 남아 있었다)
+  const skipped = Object.keys(cfg.stacks).filter(n => !names.includes(n));
   const msteps = ['compile', 'lint', 'build', 'test', 'extra'];
   if (flag('--dry-run')) {
     console.log(JSON.stringify({ level: 'main', branch, head, since: since ?? null, pending_commits: pending ? pending.length : null, stacks: Object.fromEntries(names.map(n => [n, Object.fromEntries(msteps.map(s => [s, s === 'extra' ? cfg.stacks[n].extra : cfg.stacks[n][s] ?? null]))])) }, null, 2));
@@ -610,11 +719,17 @@ async function runMainGate() {
   }
   const shell = resolveShell(cfg);
   await viaQueue(); // 줄을 선다 — 차례가 오면 새 프로세스가 처음부터 돈다(기다리는 동안 들어온 커밋까지 head·용의 커밋에 잡힌다)
+  // 이어 돌리기(--resume): 같은 head 를 잰 마지막 기록에서 통과한 명령은 다시 돌리지 않는다(작업트리는 위에서 깨끗함을 확인했다)
+  const carry = flag('--resume') ? carryOf(rec.last, r => r.head === head) : { map: new Map(), why: null };
+  if (flag('--resume') && carry.why) console.error(`[gate] --resume: 이어 돌릴 것이 없다(${carry.why}) - 처음부터 돈다`);
   const t0 = Date.now();
   const logDir = join(configRoot, cfg.runtime_dir, 'gate');
   mkdirSync(logDir, { recursive: true });
   const chunks = [`# caseworker gate main · ${branch} · ${nowIso()} · head ${head}\n`];
   if (queueWaitS >= 1) chunks.push(`# queue wait ${queueWaitS}s\n`);
+  if (flag('--resume')) chunks.push(`# resume: ${carry.why ? `이어 돌릴 것이 없다(${carry.why})` : `같은 head 의 ${rec.last.at} 기록에서 통과한 명령 ${carry.map.size}개는 다시 돌리지 않는다`}\n`);
+  if (skipped.length) chunks.push(`# partial: ${skipped.join(', ')} 스택은 돌지 않는다 - 이 기록은 전체 통과가 아니다\n`);
+  const cmdsOut = [], failedLines = {}, flakyOut = {};
   const results = Object.fromEntries(msteps.map(s => [s, 'NOT_RUN']));
   const per = Object.fromEntries(msteps.map(s => [s, []]));
   const stacks = {};
@@ -631,43 +746,84 @@ async function runMainGate() {
       const ad = step === 'test' ? relatedAdapter(s) : null;
       const dt = ad?.adapter === 'gradle-junit' ? ad : null;
       const since = Date.now();
-      let v = 'PASS', lastExit = 0;
-      for (const cmd of cmds) {
+      let v = 'PASS', lastExit = 0, lastTimedOut = false, lastFo = null;
+      for (const [i, cmd] of cmds.entries()) {
+        const key = `${name}.${step}#${i}`;
+        const c = carry.map.get(key);
+        if (c && c.cmd === cmd) {
+          cmdsOut.push({ key, cmd, verdict: 'PASS', seconds: c.seconds, at: c.at, carried: true });
+          chunks.push(`\n## ${name}.${step} $ ${cmd}\n## 이어 돌리기: 같은 head 에서 ${c.at} 에 통과한 기록을 쓴다(다시 돌리지 않았다)\n`);
+          continue;
+        }
         console.error(`[gate] main ${name}.${step}: ${cmd}`);
         const r = runCmd(shell, cmd, { cwd: dir, env, timeoutS: cfg.gate.timeout_s });
         chunks.push(`\n## ${name}.${step} $ ${cmd}\n## exit=${r.status} ${r.seconds}s${r.timedOut ? ' TIMEOUT' : ''}\n${r.log}\n`);
-        lastExit = r.status;
+        cmdsOut.push({ key, cmd, verdict: r.status === 0 ? 'PASS' : 'FAIL', seconds: r.seconds, at: nowIso(), ...(r.timedOut ? { timed_out: true } : {}) });
+        lastExit = r.status; lastTimedOut = r.timedOut;
         if (r.timedOut) timedOut.push(`${name}.${step}`);
-        if (r.status !== 0) { v = 'FAIL'; console.error(`[gate] main ${name}.${step} FAIL (exit ${r.status}${r.timedOut ? ', timeout' : ''})`); break; }
+        if (r.status !== 0) {
+          v = 'FAIL';
+          console.error(`[gate] main ${name}.${step} FAIL (exit ${r.status}${r.timedOut ? ', timeout' : ''})`);
+          if (step === 'test' || step === 'extra') { lastFo = failedFromOutput(r.out, { cwd: dir }); if (lastFo) failedLines[key] = { tests: lastFo.tests, names: lastFo.names }; }
+          break;
+        }
       }
-      if (dt && v === 'FAIL') { const f = failedTests(() => collectEntries(dt, dir, { exit: lastExit, since })); if (f) failedOut[name] = f; }
+      if (step === 'test' && v === 'FAIL') {
+        const f = dt ? failedTests(() => collectEntries(dt, dir, { exit: lastExit, since })) : null;
+        if (f) failedOut[name] = f;
+        // 흔들림 가르기 - gradle 은 리포트의 스위트, vitest 는 출력의 파일 줄로 고른다(이름을 다 알 때만 · 시간 초과면 하지 않는다)
+        const fdt = relatedAdapter(s) ?? null;
+        const fnames = f ? (f.names.length === f.suites ? f.names : null) : fdt?.adapter === 'vitest' ? lastFo?.files : null;
+        const fl = lastTimedOut || !fdt ? null : flakyRerun({ shell, label: name, tag: 'main', dt: fdt, dir, env, names: fnames, chunks, logDir, target: { head } });
+        if (fl) flakyOut[name] = fl;
+      }
       stacks[name][step] = v; per[step].push(v);
     }
   }
-  const whyFailed = { ...(Object.keys(failedOut).length ? { failed_tests: failedOut } : {}), ...(timedOut.length ? { timed_out: timedOut } : {}) };
+  const whyFailed = { ...(Object.keys(failedOut).length ? { failed_tests: failedOut } : {}), ...(Object.keys(failedLines).length ? { failed_output: failedLines } : {}), ...(Object.keys(flakyOut).length ? { flaky: flakyOut } : {}), ...(timedOut.length ? { timed_out: timedOut } : {}) };
+  const carriedN = cmdsOut.filter(c => c.carried).length;
+  const scope = { ...(skipped.length ? { partial: true, skipped_stacks: skipped } : {}), ...(carriedN ? { resumed: { carried: carriedN, from: rec.last.at } } : {}) };
   for (const step of msteps) results[step] = per[step].includes('FAIL') ? 'FAIL' : per[step].includes('PASS') ? 'PASS' : 'SKIPPED';
   const overall = msteps.every(k => results[k] === 'PASS' || results[k] === 'SKIPPED') ? 'PASS' : 'FAIL';
   const at = nowIso();
   const duration_s = +((Date.now() - t0) / 1000).toFixed(1);
   const logPath = join(logDir, `main-${at.replace(/[:.]/g, '-')}.log`);
-  writeFileSync(logPath, chunks.join(''), 'utf8');
+  const logText = chunks.join('');
+  writeFileSync(logPath, logText, 'utf8');
   const log = relative(configRoot, logPath).replace(/\\/g, '/');
   const waited = queueWaitS != null ? { queue_wait_s: queueWaitS } : {};
-  const entry = { head, at, overall, results, stacks, ...whyFailed, duration_s, ...waited, log, since: since ?? null, commits: pending ?? null };
+  const entry = { head, at, overall, results, stacks, ...scope, ...whyFailed, cmds: cmdsOut, duration_s, ...waited, log, log_sha256: sha256(Buffer.from(logText, 'utf8')), since: since ?? null, commits: pending ?? null };
   rec.last = entry;
-  if (overall === 'PASS') rec.last_pass = { head, at };
-  rec.history = [...(rec.history ?? []), { head, at, overall, duration_s, ...waited, commits: pending ? pending.length : null }].slice(-30);
+  // 마지막 PASS 는 모든 스택을 돈 통과만 - 일부 스택만 돈 통과가 「전체가 통과한 head」를 옮기면 용의 커밋 범위와 배포 확인이 함께 틀어진다
+  if (overall === 'PASS' && !skipped.length) rec.last_pass = { head, at };
+  rec.history = [...(rec.history ?? []), { head, at, overall, duration_s, ...waited, commits: pending ? pending.length : null, ...(skipped.length ? { partial: true } : {}), ...(carriedN ? { resumed: carriedN } : {}) }].slice(-30);
   writeFileSync(recPath, JSON.stringify(rec, null, 2) + '\n', 'utf8');
   herdrPing(cwd, `gate main ${overall}`, { title: `${cfg.default_branch} gate main ${overall}`, body: overall === 'FAIL' ? Object.entries(results).filter(([, v]) => v === 'FAIL').map(([k]) => k).join(', ') : `${duration_s}s · 커밋 ${pending ? pending.length : '?'}개 검증`, sound: overall === 'FAIL' ? 'request' : 'done' });
-  const out = { level: 'main', overall, head, results, stacks, ...whyFailed, duration_s, ...waited, log, since: since ?? null, pending_commits: pending ? pending.length : null, suspects: overall === 'FAIL' ? (pending ?? []).slice(0, 30) : undefined };
+  const out = { level: 'main', overall, head, results, stacks, ...scope, ...whyFailed, duration_s, ...waited, log, since: since ?? null, pending_commits: pending ? pending.length : null, suspects: overall === 'FAIL' ? (pending ?? []).slice(0, 30) : undefined };
   if (json) console.log(JSON.stringify(out, null, 2));
   else {
     console.log(`[gate] main ${overall} · ${duration_s}s${queueWaitS >= 1 ? ` (대기 ${queueWaitS}s)` : ''} · head ${head.slice(0, 8)} · 직전 PASS 이후 커밋 ${pending ? pending.length : '?'}개`);
     for (const [k, v] of Object.entries(results)) console.log(`  ${k.padEnd(8)} ${v}`);
+    if (skipped.length) console.log(`  ⚠ 일부 스택만 돌았다(돌지 않은 스택: ${skipped.join(', ')}) - 이 기록은 전체 통과가 아니다: 마지막 PASS 를 옮기지 않았고 배포 확인(--deploy-check)도 받지 않는다. 실패한 것만 다시 돌리려면 --main --resume`);
+    if (carriedN) console.log(`  이어돌림 명령 ${carriedN}개는 같은 head 의 앞선 기록(${scope.resumed.from})에서 통과한 것을 썼다`);
     for (const [n, f] of Object.entries(failedOut)) console.log(`  실패     ${failedLine(n, f)}`);
-    if (timedOut.length) console.log(`  시간초과 ${timedOut.join(', ')} — gate.timeout_s=${cfg.gate.timeout_s} 에 걸려 중단됐다(테스트 실패와 다르다)`);
+    for (const [k, f] of Object.entries(failedLines)) console.log(`  실패줄   ${outputLine(k, f)}`);
+    for (const [n, f] of Object.entries(flakyOut)) console.log(`  흔들림   ${flakyLine(n, f)}`);
+    if (timedOut.length) console.log(`  시간초과 ${timedOut.join(', ')} — gate.timeout_s=${cfg.gate.timeout_s} 에 걸려 중단됐다(테스트 실패와 다르다 · 통과한 명령은 두고 나머지만 다시: --main --resume)`);
     console.log(`  log      ${log}`);
     if (overall === 'FAIL' && pending?.length) console.log(`  용의 커밋(직전 PASS 이후, first-parent):\n    ${pending.slice(0, 30).join('\n    ')}`);
   }
   process.exit(overall === 'PASS' ? 0 : 1);
+}
+
+// ---------- --deploy-check: 배포 전 확인(판정만 - 시험을 돌리지 않는다) ----------
+// 이슈 게이트가 시험을 뒤로 미룬 프로젝트(push_level=dod·related)에서 전체 시험은 --main 한 곳에서만 돈다. 배포하려는 커밋이 그 통과 기록의
+// 바로 그 커밋인지를 사람이 --status 출력을 눈으로 견주지 않고 종료 코드로 받는다. 판정은 lib/gate-core.mjs deployVerdict(훅과 같은 함수).
+function runDeployCheck() {
+  const arg = opt('--deploy-check');
+  const commit = arg && !arg.startsWith('--') ? arg : 'HEAD';
+  const v = deployVerdict({ cfg, configRoot, root, commit });
+  if (json) console.log(JSON.stringify(v, null, 2));
+  else console.log(`[gate] deploy-check ${v.ok ? 'OK' : 'BLOCKED'} · ${v.code} - ${v.reason}`);
+  process.exit(v.ok ? 0 : 1);
 }

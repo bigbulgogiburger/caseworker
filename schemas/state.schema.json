@@ -101,7 +101,27 @@
         "duration_s": { "type": "number" },
         "queue_wait_s": { "type": "number", "description": "대기열에서 차례를 기다린 시간(초). 줄을 서지 않은 게이트(경량·dod·--no-queue)에는 없다. 실제로 걸린 시간 = queue_wait_s + duration_s" },
         "at": { "type": "string" },
-        "full_at": { "type": ["string", "null"] }
+        "full_at": { "type": ["string", "null"] },
+        "cmds": {
+          "type": "array",
+          "description": "명령별 결과 - 이어 돌리기(gate.mjs --resume)가 같은 트리의 다음 실행에서 읽는다. carried = 이번에 돌지 않고 같은 트리의 앞선 통과 기록을 쓴 명령",
+          "items": {
+            "type": "object",
+            "required": ["key", "cmd", "verdict"],
+            "properties": {
+              "key": { "type": "string", "description": "<스택>.<단계>#<순번>" },
+              "cmd": { "type": "string" },
+              "verdict": { "type": "string", "enum": ["PASS", "FAIL"] },
+              "seconds": { "type": "number" },
+              "at": { "type": "string" },
+              "carried": { "type": "boolean" },
+              "timed_out": { "type": "boolean" }
+            }
+          }
+        },
+        "resumed": { "type": "object", "description": "이어 돌린 실행 - {carried: 다시 돌리지 않은 명령 수, from: 그 통과 기록의 시각}" },
+        "failed_output": { "type": "object", "description": "실패한 명령(<스택>.<단계>#<순번>)의 출력에서 뽑은 실패 줄 {tests, names[]} - 리포트를 읽지 못하는 러너도 이름이 남는다. 판정에는 쓰지 않는다" },
+        "flaky": { "type": "object", "description": "스택별 흔들림 가르기 {names[], rerun: PASS|FAIL|UNKNOWN, seconds} - 실패한 것만 같은 트리에서 한 번 따로 다시 돌린 결과. PASS 여도 게이트 판정은 FAIL 그대로다" }
       }
     },
     "review": {
@@ -117,6 +137,7 @@
         "blockers_open": { "type": "integer" },
         "round": { "type": "integer" },
         "delta_passes": { "type": "integer" },
+        "polish_passes": { "type": "integer", "description": "이 라운드에서 blocker 가 없는 상태로 다시 돈 델타 수 - review.delta_max 와 견준다" },
         "at": { "type": "string" }
       }
     },

@@ -53,6 +53,8 @@ node "<P>/scripts/setup.mjs" detect --cwd <프로젝트 루트> --json
 | `branch_pattern` / `branch_template` | 브랜치 이름 관례가 감지 안 될 때 |
 | `default_branch` | `origin/HEAD` 로 못 정했을 때 |
 | 스택별 게이트 명령 보정 | [references/stack-defaults.md](references/stack-defaults.md) 의 흔한 함정을 후보로 제시 |
+| `gate.push_level` | 새 설치는 묻지 않고 기본값(`full`)으로 시작한다. 이슈 몇 건을 돈 뒤 `check` 의 `advice` 에 `push-level` 권고가 나오면(push 전 게이트 한 번이 15분을 넘긴다) 그 숫자와 함께 `dod` · `related` · 그대로 중에서 고르게 한다. 내리면 전체 시험은 머지 뒤 `gate.mjs --main` 한 번이 되고, 배포 전에는 `gate.mjs --deploy-check` 가 필수다 |
+| `deploy.commands` | 이 저장소에서 배포를 명령으로 하면(배포 스크립트 · CLI) 그 명령의 정규식을 묻는다. 적어 두면 전체 시험을 통과하지 않은 커밋의 배포를 훅이 막는다. 모르면 비워 두고 보고에 "배포 전 `gate.mjs --deploy-check` 는 손으로" 를 남긴다 |
 | `dispatch` | 프로젝트 `agents/` 가 있으면 그 이름을, 없으면 `caseworker:*` 제네릭 기본값을 제안하고 그대로 쓸지 확인 |
 
 ## 1b. 트래커 선택
@@ -98,6 +100,8 @@ node "<P>/scripts/setup.mjs" check --json
 ```
 
 항목별 `{id, ok, detail, failClosedStage}` — node·git·Git Bash(win32)·codex CLI·harness.json 스키마 유효성·`gate.mjs --commit --dry-run`·`gate.mjs --full --dry-run`. **`ok:false` 여도 설치를 막지 않는다** — 그 항목이 물고 있는 단계를 "fail-closed" 로 그대로 보고한다(예: codex CLI 없음 → verify 단계는 codex 를 건너뛰고 가용 Codex 리뷰 실행기가 없다는 사실을 미리 알린다).
+
+`advice[]` 는 점검 항목이 아니라 **권고**다(`ok` 에 들지 않는다). 지난 게이트 기록의 숫자로 `push-level`(이슈마다는 빠르게, 전체는 머지 뒤 한 번) · `deploy`(배포 전 확인) 를 권한다. 숫자와 함께 그대로 보여 주고, 설정을 고칠지는 사용자가 정한다. 값을 적지 않은 프로젝트의 기본은 계속 `full` 이다(업데이트만으로 검증이 약해지지 않는다).
 
 ## 4. inject — 위반 주입 6종
 
